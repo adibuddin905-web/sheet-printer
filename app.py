@@ -310,44 +310,152 @@ def get_doc(path, dpi):
 
 
 _INV_CACHE = {}
+_CROP_CACHE = {}
+_ROT_SIGN = [None]
 
 
-def inverted_doc(doc, pno, full, regions, dpi):
-    """One-page PDF holding the page as a picture with colours inverted.
-    full: invert everything.  regions: list of polygons (points 0..1 of the page);
-    inside a polygon the colours are flipped again (so full + area = area stays normal)."""
-    regions = tuple(tuple((float(x), float(y)) for (x, y) in r) for r in (regions or ()))
-    key = (id(doc), pno, bool(full), regions, int(round(dpi)))
-    hit = _INV_CACHE.get(key)
-    if hit is not None:
-        return hit[1]
+def _remember(cache, key, doc, new):
+    if len(cache) > 12:
+        cache.clear()
+    cache[key] = (doc, new)  # keeps the source alive so id(doc) stays valid
+    return new
+
+
+def _reg_key(regions):
+    return tuple(tuple((round(float(x), 5), round(float(y), 5)) for (x, y) in r)
+                 for r in (regions or ()))
+
+
+def _page_image(doc, pno, full, regions, dpi):
+    """Page as a PIL picture (optionally inverted). Returns (image, zoom)."""
     page = doc[pno]
     rect = page.rect
     zoom = max(dpi, 72.0) / 72.0
     zoom = min(zoom, 8000.0 / max(rect.width, rect.height))
     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
     img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-    inv = ImageOps.invert(img)
-    if regions:
-        mask = Image.new("L", img.size, 0)
-        draw = ImageDraw.Draw(mask)
-        for poly in regions:
-            if len(poly) >= 3:
-                draw.polygon([(x * (img.width - 1), y * (img.height - 1)) for (x, y) in poly],
-                             fill=255)
-        base, other = (inv, img) if full else (img, inv)
-        result = Image.composite(other, base, mask)
-    else:
-        result = inv if full else img
+    if full or regions:
+        inv = ImageOps.invert(img)
+        if regions:
+            mask = Image.new("L", img.size, 0)
+            draw = ImageDraw.Draw(mask)
+            for poly in regions:
+                if len(poly) >= 3:
+                    draw.polygon([(x * (img.width - 1), y * (img.height - 1)) for (x, y) in poly],
+                                 fill=255)
+            base, other = (inv, img) if full else (img, inv)
+            img = Image.composite(other, base, mask)
+        else:
+            img = inv
+    return img, zoom
+
+
+def inverted_doc(doc, pno, full, regions, dpi):
+    """One-page PDF holding the page as a picture with colours inverted.
+    full: invert everything.  regions: polygons (points 0..1 of the page);
+    inside a polygon the colours are flipped again (full + area = area stays normal)."""
+    regions = _reg_key(regions)
+    key = (id(doc), pno, bool(full), regions, int(round(dpi)))
+    hit = _INV_CACHE.get(key)
+    if hit is not None:
+        return hit[1]
+    rect = doc[pno].rect
+    img, _ = _page_image(doc, pno, full, regions, dpi)
     buf = io.BytesIO()
-    result.save(buf, "PNG", compress_level=1)
+    img.save(buf, "PNG", compress_level=1)
     new = fitz.open()
     p = new.new_page(width=rect.width, height=rect.height)
     p.insert_image(p.rect, stream=buf.getvalue())
-    if len(_INV_CACHE) > 12:
-        _INV_CACHE.clear()
-    _INV_CACHE[key] = (doc, new)  # keeps the source alive so id(doc) stays valid
-    return new
+    return _remember(_INV_CACHE, key, doc, new)
+
+
+def rotated_doc(doc, pno, full, regions, angle, dpi):
+    """Page turned by any angle (clockwise, degrees) as a picture, corners transparent."""
+    regions = _reg_key(regions)
+    key = ("rot", id(doc), pno, bool(full), regions, round(float(angle), 3), int(round(dpi)))
+    hit = _INV_CACHE.get(key)
+    if hit is not None:
+        return hit[1]
+    img, zoom = _page_image(doc, pno, full, regions, dpi)
+    turned = img.convert("RGBA").rotate(-float(angle), resample=Image.BICUBIC, expand=True)
+    buf = io.BytesIO()
+    turned.save(buf, "PNG", compress_level=1)
+    new = fitz.open()
+    p = new.new_page(width=turned.width / zoom, height=turned.height / zoom)
+    p.insert_image(p.rect, stream=buf.getvalue())
+    return _remember(_INV_CACHE, key, doc, new)
+
+
+def cropped_doc(doc, pno, crop):
+    """One-page PDF with only the cropped part (stays sharp / vector).
+    crop = (x0, y0, x1, y1) as fractions of the page."""
+    key = (id(doc), pno, tuple(round(float(v), 6) for v in crop))
+    hit = _CROP_CACHE.get(key)
+    if hit is not None:
+        return hit[1]
+    r = doc[pno].rect
+    clip = fitz.Rect(r.x0 + crop[0] * r.width, r.y0 + crop[1] * r.height,
+                     r.x0 + crop[2] * r.width, r.y0 + crop[3] * r.height)
+    new = fitz.open()
+    p = new.new_page(width=clip.width, height=clip.height)
+    p.show_pdf_page(p.rect, doc, pno, clip=clip)
+    return _remember(_CROP_CACHE, key, doc, new)
+
+
+def rot_sign():
+    """+1 if show_pdf_page(rotate=+90) turns clockwise in this PyMuPDF, else -1."""
+    if _ROT_SIGN[0] is None:
+        sign = 1
+        try:
+            a = fitz.open()
+            p = a.new_page(width=100, height=50)
+            p.draw_rect(fitz.Rect(0, 0, 20, 20), color=(0, 0, 0), fill=(0, 0, 0))
+            b = fitz.open()
+            q = b.new_page(width=50, height=100)
+            q.show_pdf_page(q.rect, a, 0, rotate=90)
+            pix = q.get_pixmap(alpha=False)
+            if sum(pix.pixel(45, 5)[:3]) > 380:  # top-right is white: it turned the other way
+                sign = -1
+        except Exception:
+            sign = 1
+        _ROT_SIGN[0] = sign
+    return _ROT_SIGN[0]
+
+
+def _dims(w, h, crop, angle):
+    """Size (mm) of a design after crop and rotation."""
+    if crop:
+        w, h = w * (crop[2] - crop[0]), h * (crop[3] - crop[1])
+    a = math.radians(float(angle or 0) % 360)
+    ca, sa = round(abs(math.cos(a)), 9), round(abs(math.sin(a)), 9)
+    return w * ca + h * sa, w * sa + h * ca
+
+
+def eff_size(it):
+    w, h = design_size_mm(it["doc"], it["page"])
+    return _dims(w, h, it.get("crop"), it.get("angle", 0))
+
+
+def prep_item(it, s, keep):
+    """Returns (doc, page_no, quarter_turns_in_degrees) ready to be placed."""
+    doc, pno = it["doc"], it["page"]
+    if it.get("crop"):
+        doc, pno = cropped_doc(doc, pno, it["crop"]), 0
+        keep.append(doc)
+    full, regions = it.get("inv_full"), it.get("regions") or ()
+    angle = float(it.get("angle", 0) or 0) % 360
+    odd = abs(angle / 90.0 - round(angle / 90.0)) > 1e-6
+    if full or regions or odd:
+        d = max(s.get("invert_dpi", 300) * it["scale"],
+                s.get("image_dpi", 300) if is_image(it["path"]) else 0, 72)
+        if odd:
+            doc = rotated_doc(doc, pno, full, regions, angle, d)
+        else:
+            doc = inverted_doc(doc, pno, full, regions, d)
+        pno = 0
+        keep.append(doc)
+    quarter = 0 if odd else (int(round(angle / 90.0)) % 4) * 90
+    return doc, pno, quarter
 
 
 def design_size_mm(doc, page_index):
@@ -480,10 +588,10 @@ def compose_mix(items, s):
     if uw <= 0 or uh <= 0:
         raise ValueError("Margins are bigger than the paper")
     rotation = s["rotation"]
-    sizes, owner = [], []
+    sizes, owner, keys = [], [], []
     shrunk = False
     for i, it in enumerate(items):
-        dw, dh = design_size_mm(it["doc"], it["page"])
+        dw, dh = eff_size(it)
         dw, dh = dw * it["scale"], dh * it["scale"]
         if rotation == "auto":
             fit = max(min(uw / dw, uh / dh), min(uw / dh, uh / dw))
@@ -493,42 +601,45 @@ def compose_mix(items, s):
         if fit < 1.0:
             dw, dh = dw * fit * 0.9995, dh * fit * 0.9995
             shrunk = True
-        for _ in range(max(int(it["copies"]), 0)):
+        for c in range(max(int(it["copies"]), 0)):
             sizes.append((dw, dh))
             owner.append(i)
+            keys.append((it.get("id", i), c))
     if not sizes:
         raise ValueError("Set at least 1 copy for a design")
     placements, n_sheets = pack_mixed(sizes, s["paper_w"], s["paper_h"], s["margin"],
                                       s["gap_x"], s["gap_y"], rotation, s["center"],
                                       s.get("arrange", "best"))
+    manual = s.get("manual") or {}
+    for pl in placements:  # positions the user dragged by hand
+        pl["key"] = keys[pl["idx"]]
+        m = manual.get(pl["key"])
+        if m:
+            pl["sheet"], pl["x"], pl["y"] = m[0], m[1], m[2]
+    n_sheets = max(n_sheets, max(pl["sheet"] for pl in placements) + 1)
     out = fitz.open()
     for _ in range(n_sheets):
         out.new_page(width=pt(s["paper_w"]), height=pt(s["paper_h"]))
-    cache = {}
-    keep = []
+    cache, keep, prepped = {}, [], {}
     for si in range(n_sheets):  # PyMuPDF: fetch each page fresh after all are created
         page = out[si]
         border = page.new_shape() if s.get("border") else None
         for pl in placements:
             if pl["sheet"] != si:
                 continue
-            it = items[owner[pl["idx"]]]
+            oi = owner[pl["idx"]]
+            if oi not in prepped:
+                prepped[oi] = prep_item(items[oi], s, keep)
+            d_doc, d_no, quarter = prepped[oi]
             rect = fitz.Rect(pt(pl["x"]), pt(pl["y"]), pt(pl["x"] + pl["w"]), pt(pl["y"] + pl["h"]))
-            d_doc, d_no = it["doc"], it["page"]
-            if it.get("inv_full") or it.get("regions"):
-                d = max(s.get("invert_dpi", 300) * it["scale"],
-                        s.get("image_dpi", 300) if is_image(it["path"]) else 0, 72)
-                d_doc = inverted_doc(it["doc"], it["page"], it.get("inv_full"),
-                                     it.get("regions") or (), d)
-                keep.append(d_doc)
-                d_no = 0
-            _show(page, rect, d_doc, d_no, pl["rot"], cache)
+            _show(page, rect, d_doc, d_no, (int(pl["rot"]) + quarter * rot_sign()) % 360, cache)
             if border is not None:
                 border.draw_rect(rect)
         if border is not None:
             border.finish(color=(0, 0, 0), width=max(pt(s.get("border_w", 0.3)), 0.1))
             border.commit()
-    return out, {"sheets": n_sheets, "placed": len(placements), "shrunk": shrunk}
+    return out, {"sheets": n_sheets, "placed": len(placements), "shrunk": shrunk,
+                 "placements": placements}
 
 
 def render_preview(doc, index, max_side=1600):
@@ -754,6 +865,81 @@ class AreaSelector(tk.Toplevel):
         self.on_done(out)
 
 
+class CropDialog(tk.Toplevel):
+    """Draw a box on the page, or type left / top / width / height (in mm)."""
+
+    def __init__(self, master, img, page_w, page_h, on_done):
+        super().__init__(master)
+        from PIL import ImageTk
+        self.title("Crop - draw a box on the design")
+        self.transient(master)
+        self.on_done = on_done
+        self.pw, self.ph = page_w, page_h
+        scale = min(900.0 / img.width, 600.0 / img.height)
+        self.w, self.h = max(int(img.width * scale), 50), max(int(img.height * scale), 50)
+        self._photo = ImageTk.PhotoImage(img.resize((self.w, self.h), Image.LANCZOS))
+        self.rect = None
+        self.start = None
+        self.vars = {k: tk.StringVar() for k in ("left", "top", "width", "height")}
+        bar = ttk.Frame(self, padding=6)
+        bar.pack(fill="x")
+        for k, text in (("left", "Left"), ("top", "Top"), ("width", "Width"), ("height", "Height")):
+            ttk.Label(bar, text=text).pack(side="left", padx=(6, 2))
+            e = ttk.Entry(bar, textvariable=self.vars[k], width=8)
+            e.pack(side="left")
+            e.bind("<Return>", lambda ev: self.from_numbers())
+            e.bind("<FocusOut>", lambda ev: self.from_numbers())
+        ttk.Label(bar, text="mm").pack(side="left", padx=4)
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="Done - add crop to list", command=self.finish).pack(side="right", padx=6)
+        ttk.Label(self, text="Page size: %.1f x %.1f mm.  Drag with the left mouse button to draw the box."
+                  % (page_w, page_h), foreground="#555").pack(anchor="w", padx=8)
+        self.canvas = tk.Canvas(self, width=self.w, height=self.h, highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(padx=8, pady=8)
+        self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+        self.canvas.bind("<ButtonPress-1>", self.press)
+        self.canvas.bind("<B1-Motion>", self.drag)
+        self.canvas.bind("<ButtonRelease-1>", self.drag)
+        self.grab_set()
+
+    def set_rect(self, x0, y0, x1, y1):
+        x0, x1 = sorted((min(max(x0, 0.0), 1.0), min(max(x1, 0.0), 1.0)))
+        y0, y1 = sorted((min(max(y0, 0.0), 1.0), min(max(y1, 0.0), 1.0)))
+        self.rect = (x0, y0, x1, y1)
+        self.vars["left"].set("%.2f" % (x0 * self.pw))
+        self.vars["top"].set("%.2f" % (y0 * self.ph))
+        self.vars["width"].set("%.2f" % ((x1 - x0) * self.pw))
+        self.vars["height"].set("%.2f" % ((y1 - y0) * self.ph))
+        self.canvas.delete("box")
+        self.canvas.create_rectangle(x0 * self.w, y0 * self.h, x1 * self.w, y1 * self.h,
+                                     outline="#e00000", width=2, dash=(4, 3), tags="box")
+
+    def press(self, e):
+        self.start = (min(max(e.x, 0), self.w), min(max(e.y, 0), self.h))
+
+    def drag(self, e):
+        if self.start:
+            x, y = min(max(e.x, 0), self.w), min(max(e.y, 0), self.h)
+            self.set_rect(self.start[0] / self.w, self.start[1] / self.h, x / self.w, y / self.h)
+
+    def from_numbers(self):
+        try:
+            l, t, w, h = (float(self.vars[k].get().replace(",", ".")) for k in ("left", "top", "width", "height"))
+        except ValueError:
+            return
+        if w > 0 and h > 0:
+            self.set_rect(l / self.pw, t / self.ph, (l + w) / self.pw, (t + h) / self.ph)
+
+    def finish(self):
+        self.from_numbers()
+        if not self.rect or (self.rect[2] - self.rect[0]) * self.pw < 0.5 or (self.rect[3] - self.rect[1]) * self.ph < 0.5:
+            messagebox.showinfo("Crop", "Draw a box on the design first.", parent=self)
+            return
+        r = self.rect
+        self.destroy()
+        self.on_done(r)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -781,6 +967,12 @@ class App(tk.Tk):
         self.items = []
         self.single_regions = []
         self._next_id = 1
+        self.manual = {}            # dragged positions: (design id, copy) -> (sheet, x, y) in mm
+        self.last_placements = []
+        self.last_paper = (210.0, 297.0)
+        self._view = None
+        self._drag = None
+
         self.mm_spins = []
 
         self.v = {}
@@ -794,10 +986,11 @@ class App(tk.Tk):
             ("unit", "mm"), ("printer", ""), ("sheet_copies", "1"),
             ("layout", "single"), ("item_copies", "1"), ("item_scale", "100"),
             ("arrange", "Best fit (saves paper)"), ("inv_single", "0"), ("invert_dpi", "300"),
+            ("item_angle", "0"),
         ]:
             self.v[name] = tk.StringVar(value=default)
         for name, var in self.v.items():
-            if name not in ("unit", "printer", "sheet_copies", "item_copies", "item_scale"):
+            if name not in ("unit", "printer", "sheet_copies", "item_copies", "item_scale", "item_angle"):
                 var.trace_add("write", lambda *a: self.schedule())
 
         self._build_ui()
@@ -943,14 +1136,18 @@ class App(tk.Tk):
         self.canvas = tk.Canvas(right, bg="#d9d9d9", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True, pady=(8, 0))
         self.canvas.bind("<Configure>", lambda e: self.draw_soon())
+        self.canvas.bind("<ButtonPress-1>", self.drag_press)
+        self.canvas.bind("<B1-Motion>", self.drag_move)
+        self.canvas.bind("<ButtonRelease-1>", self.drag_release)
+        self.canvas.bind("<ButtonPress-3>", self.drag_reset_one)
 
     def _build_mix_panel(self, parent):
         self.mix_frame = ttk.LabelFrame(parent, text="Designs on the sheet", padding=6)
-        self.tree = ttk.Treeview(self.mix_frame, columns=("name", "size", "copies", "scale", "inv"),
+        self.tree = ttk.Treeview(self.mix_frame, columns=("name", "size", "copies", "scale", "inv", "angle"),
                                  show="headings", height=5, selectmode="extended")
         for col, text, w in (("name", "Design", 300), ("size", "Size", 130),
                              ("copies", "Copies", 70), ("scale", "Size %", 70),
-                             ("inv", "Invert", 80)):
+                             ("inv", "Invert", 80), ("angle", "Angle", 60)):
             self.tree.heading(col, text=text)
             self.tree.column(col, width=w, anchor="w")
         sb = ttk.Scrollbar(self.mix_frame, orient="vertical", command=self.tree.yview)
@@ -974,6 +1171,21 @@ class App(tk.Tk):
         ttk.Button(inv, text="All", command=lambda: self.toggle_invert(True)).pack(side="left")
         ttk.Button(inv, text="Select area for selected design...", command=self.pick_item_area).pack(side="left", padx=4)
         ttk.Button(inv, text="Clear invert", command=self.clear_invert).pack(side="left")
+        rot = ttk.Frame(self.mix_frame)
+        rot.grid(row=4, column=0, columnspan=8, sticky="w", pady=(4, 0))
+        ttk.Label(rot, text="Rotate selected:").pack(side="left")
+        for deg in (90, 180, 270):
+            ttk.Button(rot, text="%d\u00b0" % deg, width=5,
+                       command=lambda d=deg: self.rotate_items(d)).pack(side="left", padx=2)
+        ttk.Label(rot, text="Angle").pack(side="left", padx=(10, 2))
+        ttk.Spinbox(rot, textvariable=self.v["item_angle"], from_=-360, to=360, increment=1,
+                    width=7, format="%.1f").pack(side="left")
+        ttk.Button(rot, text="Set angle", command=self.set_angle).pack(side="left", padx=4)
+        ttk.Button(rot, text="Crop selected design...", command=self.crop_item).pack(side="left", padx=(14, 4))
+        ttk.Button(rot, text="Reset arrangement", command=self.reset_arrangement).pack(side="left")
+        ttk.Label(self.mix_frame, foreground="#555",
+                  text="Tip: drag a design on the sheet picture to move it. Right-click a design to put it back.").grid(
+            row=5, column=0, columnspan=8, sticky="w")
 
     # ---------- units / paper ----------
     def f(self, name):
@@ -1099,6 +1311,8 @@ class App(tk.Tk):
         except Exception as e:
             self.status.config(text="Problem: %s" % e, foreground="#b00020")
             return
+        s["manual"] = dict(self.manual)
+        self.last_paper = (s["paper_w"], s["paper_h"])
         if mix:
             if not self.items:
                 self.out = None
@@ -1148,6 +1362,7 @@ class App(tk.Tk):
             self.status.config(text="Problem: %s" % err, foreground="#b00020")
         else:
             self.out, self.preview_index, self.preview_pil = out, idx, img
+            self.last_placements = info.get("placements", []) if items is not None else []
             if items is not None:  # keep sizes / documents found in the background
                 by_id = {it["id"]: it for it in items}
                 for it in self.items:
@@ -1199,6 +1414,7 @@ class App(tk.Tk):
         self._draw_after = None
         c = self.canvas
         c.delete("all")
+        self._view = None
         if self.out is None or self.preview_pil is None:
             self.page_lbl.config(text="Sheet - / -")
             return
@@ -1213,6 +1429,7 @@ class App(tk.Tk):
         x, y = (cw - nw) // 2, (ch - nh) // 2
         c.create_rectangle(x + 4, y + 4, x + nw + 4, y + nh + 4, fill="#b5b5b5", outline="")
         c.create_image(x, y, anchor="nw", image=self._photo)
+        self._view = (x, y, nw, nh)
         c.create_rectangle(x, y, x + nw, y + nh, outline="#888")
         self.page_lbl.config(text="Sheet %d / %d" % (self.preview_index + 1, len(self.out)))
 
@@ -1266,7 +1483,7 @@ class App(tk.Tk):
                             w, h = design_size_mm(doc, pi)
                             new.append({"name": name, "path": path, "page": pi, "doc": doc,
                                         "copies": 1, "scale": 1.0, "w": w, "h": h,
-                                        "inv_full": False, "regions": []})
+                                        "inv_full": False, "regions": [], "angle": 0.0, "crop": None})
                     except Exception as e:
                         errors.append("%s\n%s" % (path, e))
             self.q.put(lambda: self._added(new, errors))
@@ -1288,9 +1505,11 @@ class App(tk.Tk):
         keep = list(self.tree.selection())
         self.tree.delete(*self.tree.get_children())
         for i, it in enumerate(self.items):
-            size = "%s x %s %s" % (self.fmt(it["w"] * it["scale"]), self.fmt(it["h"] * it["scale"]), self.unit)
+            ew, eh = _dims(it["w"], it["h"], it.get("crop"), it.get("angle", 0))
+            size = "%s x %s %s" % (self.fmt(ew * it["scale"]), self.fmt(eh * it["scale"]), self.unit)
             self.tree.insert("", "end", iid=str(i), values=(
-                it["name"], size, it["copies"], "%g" % (it["scale"] * 100), self._inv_text(it)))
+                it["name"], size, it["copies"], "%g" % (it["scale"] * 100), self._inv_text(it),
+                "%g" % round(float(it.get("angle", 0) or 0), 2)))
         keep = [i for i in keep if self.tree.exists(i)]
         if keep:
             self.tree.selection_set(keep)
@@ -1301,6 +1520,7 @@ class App(tk.Tk):
             it = self.items[int(sel[0])]
             self.v["item_copies"].set(str(it["copies"]))
             self.v["item_scale"].set("%g" % (it["scale"] * 100))
+            self.v["item_angle"].set("%g" % round(float(it.get("angle", 0) or 0), 2))
 
     def apply_items(self, everything):
         try:
@@ -1326,6 +1546,7 @@ class App(tk.Tk):
 
     def clear_items(self):
         self.items = []
+        self.manual = {}
         self.refresh_table()
         self.rebuild()
 
@@ -1353,23 +1574,28 @@ class App(tk.Tk):
         self.refresh_table()
         self.rebuild()
 
-    def _open_selector(self, path, page_no, regions, base_inverted, on_done):
-        """Renders the design in the background, then shows the selection window."""
+    def _render_then(self, path, page_no, crop, fn):
+        """Renders a design's page in the background, then calls fn(image) in the window thread."""
         dpi = self.image_dpi()
-        self.status.config(text="Preparing selection window...", foreground="#555")
+        self.status.config(text="Preparing picture...", foreground="#555")
 
         def work():
             try:
                 with FITZ_LOCK:
                     doc = get_doc(path, dpi)
                     pno = page_no if page_no is not None else parse_pages(self.v["pages"].get(), len(doc))[0]
+                    if crop:
+                        doc, pno = cropped_doc(doc, pno, crop), 0
                     img = render_preview(doc, pno, 1100)
-                self.q.put(lambda: (self.status.config(text="Select the area, then press Done", foreground="#555"),
-                                    AreaSelector(self, img, regions, base_inverted, on_done)))
+                self.q.put(lambda: (self.status.config(text="Ready", foreground="#555"), fn(img)))
             except Exception as e:
                 err = str(e)
                 self.q.put(lambda: self.status.config(text="Problem: %s" % err, foreground="#b00020"))
         threading.Thread(target=work, daemon=True).start()
+
+    def _open_selector(self, path, page_no, regions, base_inverted, on_done, crop=None):
+        self._render_then(path, page_no, crop,
+                          lambda img: AreaSelector(self, img, regions, base_inverted, on_done))
 
     def pick_single_area(self):
         if not self.src_path:
@@ -1399,7 +1625,120 @@ class App(tk.Tk):
             it["regions"] = regions
             self.refresh_table()
             self.rebuild()
-        self._open_selector(it["path"], it["page"], it["regions"], bool(it.get("inv_full")), done)
+        self._open_selector(it["path"], it["page"], it["regions"], bool(it.get("inv_full")), done,
+                            it.get("crop"))
+
+    # ---------- rotate / crop ----------
+    def rotate_items(self, delta):
+        sel = [int(i) for i in self.tree.selection()]
+        if not sel:
+            messagebox.showinfo("Rotate", "Select one or more designs in the list first.")
+            return
+        for i in sel:
+            self.items[i]["angle"] = (float(self.items[i].get("angle", 0) or 0) + delta) % 360
+        self.refresh_table()
+        self.on_item_select()
+        self.rebuild()
+
+    def set_angle(self):
+        sel = [int(i) for i in self.tree.selection()]
+        if not sel:
+            messagebox.showinfo("Rotate", "Select one or more designs in the list first.")
+            return
+        try:
+            ang = float(self.v["item_angle"].get().replace(",", ".")) % 360
+        except ValueError:
+            messagebox.showerror("Angle", "Angle must be a number, for example 90 or 12.5")
+            return
+        for i in sel:
+            self.items[i]["angle"] = ang
+        self.refresh_table()
+        self.rebuild()
+
+    def crop_item(self):
+        sel = self.tree.selection()
+        if len(sel) != 1:
+            messagebox.showinfo("Crop", "Select exactly ONE design in the list first.")
+            return
+        idx = int(sel[0])
+        it = self.items[idx]
+        c = it.get("crop") or (0.0, 0.0, 1.0, 1.0)
+        bw, bh = it["w"] * (c[2] - c[0]), it["h"] * (c[3] - c[1])
+
+        def show(img):
+            CropDialog(self, img, bw, bh, lambda r: self._crop_done(it, r))
+        self._render_then(it["path"], it["page"], it.get("crop"), show)
+
+    def _crop_done(self, it, r):
+        c = it.get("crop") or (0.0, 0.0, 1.0, 1.0)
+        cw, ch = c[2] - c[0], c[3] - c[1]
+        new = dict(it)
+        new.update(id=self._next_id, name=it["name"] + "  [crop]", copies=1, inv_full=False,
+                   regions=[], angle=0.0,
+                   crop=(c[0] + r[0] * cw, c[1] + r[1] * ch, c[0] + r[2] * cw, c[1] + r[3] * ch))
+        self._next_id += 1
+        self.items.insert(self.items.index(it) + 1, new)
+        self.refresh_table()
+        self.rebuild()
+
+    # ---------- dragging designs on the sheet picture ----------
+    def _to_mm(self, ex, ey):
+        vx, vy, vw, vh = self._view
+        return ((ex - vx) / float(vw) * self.last_paper[0],
+                (ey - vy) / float(vh) * self.last_paper[1])
+
+    def _hit(self, ex, ey):
+        if self.v["layout"].get() != "mix" or self.busy or self.out is None or not self._view:
+            return None
+        mx, my = self._to_mm(ex, ey)
+        for pl in reversed(self.last_placements):
+            if (pl["sheet"] == self.preview_index and pl["x"] <= mx <= pl["x"] + pl["w"]
+                    and pl["y"] <= my <= pl["y"] + pl["h"]):
+                return pl, mx, my
+        return None
+
+    def drag_press(self, e):
+        hit = self._hit(e.x, e.y)
+        self._drag = {"pl": hit[0], "dx": hit[1] - hit[0]["x"], "dy": hit[2] - hit[0]["y"]} if hit else None
+
+    def drag_move(self, e):
+        if not self._drag or not self._view:
+            return
+        pl = self._drag["pl"]
+        mx, my = self._to_mm(e.x, e.y)
+        vx, vy, vw, vh = self._view
+        sx, sy = vw / self.last_paper[0], vh / self.last_paper[1]
+        x0, y0 = vx + (mx - self._drag["dx"]) * sx, vy + (my - self._drag["dy"]) * sy
+        self.canvas.delete("drag")
+        self.canvas.create_rectangle(x0, y0, x0 + pl["w"] * sx, y0 + pl["h"] * sy,
+                                     outline="#e00000", width=2, dash=(4, 3), tags="drag")
+
+    def drag_release(self, e):
+        d, self._drag = self._drag, None
+        self.canvas.delete("drag")
+        if not d or not self._view:
+            return
+        pl = d["pl"]
+        mx, my = self._to_mm(e.x, e.y)
+        nx = min(max(mx - d["dx"], 0.0), max(self.last_paper[0] - pl["w"], 0.0))
+        ny = min(max(my - d["dy"], 0.0), max(self.last_paper[1] - pl["h"], 0.0))
+        if abs(nx - pl["x"]) < 0.05 and abs(ny - pl["y"]) < 0.05:
+            return
+        if not self.manual:  # first drag: keep everything else exactly where it is
+            for p in self.last_placements:
+                self.manual[p["key"]] = (p["sheet"], p["x"], p["y"])
+        self.manual[pl["key"]] = (pl["sheet"], nx, ny)
+        self.rebuild()
+
+    def drag_reset_one(self, e):
+        hit = self._hit(e.x, e.y)
+        if hit and hit[0]["key"] in self.manual:
+            del self.manual[hit[0]["key"]]
+            self.rebuild()
+
+    def reset_arrangement(self):
+        self.manual = {}
+        self.rebuild()
 
     # ---------- save / print ----------
     def save_pdf(self):
