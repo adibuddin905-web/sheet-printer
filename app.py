@@ -517,6 +517,54 @@ def _crop_marks(page, rects, s):
         shape.commit()
 
 
+NUP_GRIDS = {1: [(1, 1)], 2: [(2, 1), (1, 2)], 4: [(2, 2)], 6: [(2, 3), (3, 2)],
+             9: [(3, 3)], 16: [(4, 4)]}
+
+
+def _nup_pack(sizes, s, n):
+    """'Pages per sheet': every sheet is cut into n equal cells; each design is scaled to fit its cell."""
+    uw = s["paper_w"] - 2 * s["margin"]
+    uh = s["paper_h"] - 2 * s["margin"]
+    rotation = s["rotation"]
+
+    def fit(w, h, cw, ch):
+        if rotation == "auto":
+            return max(min(cw / w, ch / h), min(cw / h, ch / w))
+        ow, oh = _orient(w, h, int(rotation))
+        return min(cw / ow, ch / oh)
+
+    best = None
+    grids = [(c, -(-n // c)) for c in range(1, n + 1)]
+    grids = [(c, r) for (c, r) in grids if (r - 1) * c < n]  # no completely empty row
+    for (cols, rows) in grids:
+        cw = (uw - (cols - 1) * s["gap_x"]) / cols
+        ch = (uh - (rows - 1) * s["gap_y"]) / rows
+        if cw <= 0 or ch <= 0:
+            continue
+        score = sum(fit(w, h, cw, ch) for (w, h) in sizes)
+        if best is None or score > best[0]:
+            best = (score, cols, rows, cw, ch)
+    if best is None:
+        raise ValueError("Margins and gaps leave no room for %d pages per sheet" % n)
+    _, cols, rows, cw, ch = best
+    per = n
+    placements = []
+    for i, (w, h) in enumerate(sizes):
+        if rotation == "auto":
+            rot = 90 if min(cw / h, ch / w) > min(cw / w, ch / h) else 0
+        else:
+            rot = int(rotation)
+        ow, oh = _orient(w, h, rot)
+        sc = min(cw / ow, ch / oh)
+        pw, ph = ow * sc, oh * sc
+        r, c = divmod(i % per, cols)
+        placements.append({"idx": i, "sheet": i // per,
+                           "x": s["margin"] + c * (cw + s["gap_x"]) + (cw - pw) / 2.0,
+                           "y": s["margin"] + r * (ch + s["gap_y"]) + (ch - ph) / 2.0,
+                           "w": pw, "h": ph, "rot": rot})
+    return placements, -(-len(sizes) // per)
+
+
 def _pack_buckets(sizes, owner, items, args):
     """Designs with a fixed sheet number or a group name: build the sheets one by one."""
     def fits(cis):
@@ -592,7 +640,8 @@ def compose_mix(items, s):
     shrunk = False
     for i, it in enumerate(items):
         dw, dh = eff_size(it)
-        dw, dh = dw * it["scale"], dh * it["scale"]
+        k = 1.0 if s.get("nup") else it["scale"]
+        dw, dh = dw * k, dh * k
         if rotation == "auto":
             fit = max(min(uw / dw, uh / dh), min(uw / dh, uh / dw))
         else:
@@ -609,9 +658,11 @@ def compose_mix(items, s):
         raise ValueError("Set at least 1 copy for a design")
     args = (s["paper_w"], s["paper_h"], s["margin"], s["gap_x"], s["gap_y"], rotation,
             s["center"], s.get("arrange", "best"), s.get("limit", 0))
-    use_buckets = any(it.get("sheet") or (it.get("group") or "").strip()
-                      for it in items if int(it["copies"]) > 0)
-    if use_buckets:
+    use_buckets = (not s.get("nup")) and any(
+        it.get("sheet") or (it.get("group") or "").strip() for it in items if int(it["copies"]) > 0)
+    if s.get("nup"):
+        placements, n_sheets = _nup_pack(sizes, s, int(s["nup"]))
+    elif use_buckets:
         placements, n_sheets = _pack_buckets(sizes, owner, items, args)
     else:
         placements, n_sheets = pack_mixed(sizes, *args)
@@ -1117,7 +1168,7 @@ class App(tk.Tk):
             ("center", "1"), ("crop", "1"), ("border", "0"), ("border_w", "0.3"),
             ("image_dpi", "300"), ("mark_len", "4"), ("mark_off", "1"), ("unit", "mm"),
             ("arrange", "Best fit (saves paper)"), ("invert_dpi", "300"), ("pages", "all"),
-            ("limit", "0"), ("printer", ""), ("sheet_copies", "1"),
+            ("limit", "0"), ("printer", ""), ("sheet_copies", "1"), ("nup", "Off (real size)"),
             ("d_copies", "1"), ("d_scale", "100"), ("d_angle", "0"), ("d_inv", "0"),
             ("d_sheet", "Auto"), ("d_group", ""), ("d_step", "1"),
         ]:
@@ -1430,6 +1481,15 @@ class App(tk.Tk):
         num("Gap sideways", "gap_x", 1, "mm", unit=True)
         num("Gap up / down", "gap_y", 1, "mm", unit=True)
         head("Arrangement")
+        ttk.Label(p, text="Pages per sheet").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Combobox(p, textvariable=self.v["nup"], values=["Off (real size)", "1", "2", "4", "6", "9", "16"],
+                     width=14).grid(row=r, column=1, columnspan=2, sticky="w")
+        r += 1
+        ttk.Label(p, foreground="#555", wraplength=270,
+                  text="Off = real size. Pick a number from the list or TYPE any number (like 8 or 12): "
+                       "each sheet is split into that many equal parts and every design is "
+                       "scaled to fit its part. Size % and Put on sheet are ignored then.").grid(row=r, column=0, columnspan=3, sticky="w")
+        r += 1
         ttk.Label(p, text="Order").grid(row=r, column=0, sticky="w", pady=3)
         ttk.Combobox(p, textvariable=self.v["arrange"], values=list(ARRANGE_MODES), width=22,
                      state="readonly").grid(row=r, column=1, columnspan=2, sticky="w")
@@ -1547,6 +1607,18 @@ class App(tk.Tk):
         except ValueError:
             return 300.0
 
+    def _nup(self):
+        txt = self.v["nup"].get().strip()
+        if txt == "" or txt.lower().startswith("off"):
+            return 0
+        try:
+            n = int(float(txt))
+        except ValueError:
+            raise ValueError("Pages per sheet must be a number, for example 4, 8 or 12 (or Off)")
+        if n < 1 or n > 100:
+            raise ValueError("Pages per sheet must be between 1 and 100")
+        return n
+
     def settings(self):
         s = {
             "paper_w": self.mm("paper_w"), "paper_h": self.mm("paper_h"),
@@ -1559,6 +1631,7 @@ class App(tk.Tk):
             "border": self.v["border"].get() == "1", "border_w": self.mm("border_w"),
             "arrange": ARRANGE_MODES.get(self.v["arrange"].get(), "best"),
             "limit": max(int(float(self.v["limit"].get() or 0)), 0),
+            "nup": self._nup(),
             "invert_dpi": self._invert_dpi(), "image_dpi": self.image_dpi(),
         }
         if s["paper_w"] <= 0 or s["paper_h"] <= 0:
@@ -1889,6 +1962,8 @@ class App(tk.Tk):
     def _fill_count(self, it):
         try:
             s = self.settings()
+            if s["nup"]:
+                return s["nup"]
             w, h = _dims(it["w"], it["h"], it.get("crop"), it.get("angle", 0))
             w, h = w * it["scale"], h * it["scale"]
             rot = s["rotation"]
