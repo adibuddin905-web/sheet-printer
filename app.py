@@ -1244,7 +1244,7 @@ class App(tk.Tk):
         self.tree.bind("<Delete>", lambda e: self.remove_item())
         bf = ttk.Frame(left)
         bf.pack(fill="x", pady=(6, 0))
-        for i, (text, cmd) in enumerate((("Move up", self.move_up), ("Move down", self.move_down),
+        for i, (text, cmd) in enumerate((("Order up", self.move_up), ("Order down", self.move_down),
                                          ("Duplicate", self.duplicate_item), ("Remove", self.remove_item))):
             ttk.Button(bf, text=text, command=cmd).grid(row=i // 2, column=i % 2, sticky="we", padx=2, pady=2)
         bf.columnconfigure(0, weight=1)
@@ -1272,6 +1272,19 @@ class App(tk.Tk):
         ttk.Button(nav, text="Next sheet  \u25b6", command=lambda: self.nav(1)).pack(side="left")
         self.canvas = tk.Canvas(mid, bg="#d9d9d9", highlightthickness=0, takefocus=1)
         self.canvas.pack(fill="both", expand=True, pady=(6, 0))
+        bar = ttk.LabelFrame(mid, text="Selected design", padding=6)
+        bar.pack(fill="x", pady=(6, 0))
+        self.bar_lbl = ttk.Label(bar, text="Tap a design on the sheet first", foreground="#555", width=26)
+        self.bar_lbl.pack(side="left")
+        mv = ttk.Frame(bar)
+        mv.pack(side="left", padx=10)
+        for text, dx, dy in (("\u25b2 Up", 0, -1), ("\u25bc Down", 0, 1), ("\u25c0 Left", -1, 0), ("\u25b6 Right", 1, 0)):
+            ttk.Button(mv, text=text, width=8, command=lambda a=dx, b=dy: self.nudge(a, b)).pack(side="left", padx=2)
+        ttk.Label(bar, text="Step").pack(side="left", padx=(8, 2))
+        self.spin(bar, "d_step", 0.5, "float", 0.1, 100, width=5).pack(side="left")
+        ttk.Label(bar, text="mm").pack(side="left", padx=(2, 12))
+        for text, d in (("\u25c0 To previous sheet", -1), ("To next sheet \u25b6", 1), ("To a new sheet", "new")):
+            ttk.Button(bar, text=text, command=lambda d=d: self.send_sheet(d)).pack(side="left", padx=2)
         ttk.Label(mid, foreground="#555",
                   text="Tap a design on the sheet to select it. Arrow keys move it (hold Shift for bigger steps), "
                        "or use the arrow buttons on the right.").pack(anchor="w", pady=(4, 0))
@@ -1293,6 +1306,15 @@ class App(tk.Tk):
         self.d_size_lbl = ttk.Label(p, text="", foreground="#555")
         self.d_size_lbl.grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 8))
         r = 2
+        ttk.Label(p, text="Put on sheet", style="Head.TLabel").grid(row=r, column=0, sticky="w", pady=3)
+        self.d_sheet_cb = ttk.Combobox(p, textvariable=self.v["d_sheet"], width=8,
+                                       values=["Auto"] + [str(i) for i in range(1, 21)])
+        self.d_sheet_cb.grid(row=r, column=1, sticky="w")
+        ttk.Label(p, text="(Auto = app decides)", foreground="#555").grid(row=r, column=2, sticky="w", padx=4)
+        self.d_sheet_cb.bind("<<ComboboxSelected>>", lambda e: self.apply_design())
+        self.d_sheet_cb.bind("<Return>", lambda e: self.apply_design())
+        self.d_sheet_cb.bind("<FocusOut>", lambda e: self.apply_design())
+        r += 1
         ttk.Label(p, text="Copies").grid(row=r, column=0, sticky="w", pady=3)
         cf = ttk.Frame(p)
         cf.grid(row=r, column=1, columnspan=2, sticky="w")
@@ -1336,14 +1358,6 @@ class App(tk.Tk):
         r += 1
         ttk.Separator(p).grid(row=r, column=0, columnspan=3, sticky="we", pady=8)
         r += 1
-        ttk.Label(p, text="Put on sheet").grid(row=r, column=0, sticky="w", pady=3)
-        self.d_sheet_cb = ttk.Combobox(p, textvariable=self.v["d_sheet"], width=8,
-                                       values=["Auto"] + [str(i) for i in range(1, 21)])
-        self.d_sheet_cb.grid(row=r, column=1, sticky="w")
-        self.d_sheet_cb.bind("<<ComboboxSelected>>", lambda e: self.apply_design())
-        self.d_sheet_cb.bind("<Return>", lambda e: self.apply_design())
-        self.d_sheet_cb.bind("<FocusOut>", lambda e: self.apply_design())
-        r += 1
         ttk.Label(p, text="Keep together\n(group name)").grid(row=r, column=0, sticky="w", pady=3)
         ge = ttk.Entry(p, textvariable=self.v["d_group"], width=10)
         ge.grid(row=r, column=1, sticky="w")
@@ -1359,18 +1373,9 @@ class App(tk.Tk):
         self.d_copy_lbl = ttk.Label(p, text="Move on the sheet", style="Head.TLabel")
         self.d_copy_lbl.grid(row=r, column=0, columnspan=3, sticky="w")
         r += 1
-        pad = ttk.Frame(p)
-        pad.grid(row=r, column=0, columnspan=3, pady=4)
-        for text, col, row, dx, dy in (("\u25b2", 1, 0, 0, -1), ("\u25c0", 0, 1, -1, 0),
-                                       ("\u25b6", 2, 1, 1, 0), ("\u25bc", 1, 2, 0, 1)):
-            ttk.Button(pad, text=text, width=5, command=lambda a=dx, b=dy: self.nudge(a, b)).grid(
-                row=row, column=col, padx=2, pady=2)
-        r += 1
-        stf = ttk.Frame(p)
-        stf.grid(row=r, column=0, columnspan=3, sticky="w")
-        ttk.Label(stf, text="Each step").pack(side="left")
-        self.spin(stf, "d_step", 0.5, "float", 0.1, 100, width=5).pack(side="left", padx=4)
-        ttk.Label(stf, text="mm").pack(side="left")
+        ttk.Label(p, foreground="#555", wraplength=270,
+                  text="Use the Up / Down / Left / Right and sheet buttons under the sheet picture.").grid(
+            row=r, column=0, columnspan=3, sticky="w")
         r += 1
         ttk.Button(p, text="Back to automatic position", command=self.reset_position).grid(
             row=r, column=0, columnspan=3, sticky="we", pady=(6, 2))
@@ -1633,6 +1638,10 @@ class App(tk.Tk):
             cur = self.cur()
             if cur:
                 self._update_size_lbl(cur)
+                self._update_copy_label()
+                pl = self._pl_for(self.sel_key) if self.sel_key else None
+                if pl:
+                    self.status.config(text=txt + "  |  selected design is on sheet %d" % (self._eff(pl)[0] + 1))
         self.draw_preview()
         if self.pending:
             self.pending = False
@@ -1787,6 +1796,7 @@ class App(tk.Tk):
                 self.d_size_lbl.config(text="")
                 self.d_areas.config(text="")
                 self.d_copy_lbl.config(text="Move on the sheet")
+                self.bar_lbl.config(text="Tap a design on the sheet first", foreground="#555")
                 return
             self.d_title.config(text=it["name"])
             self.v["d_copies"].set(str(it["copies"]))
@@ -1814,6 +1824,12 @@ class App(tk.Tk):
         it = self.cur()
         if it and self.sel_key:
             self.d_copy_lbl.config(text="Move copy %d of %d" % (self.sel_key[1] + 1, it["copies"]))
+            pl = self._pl_for(self.sel_key)
+            where = "  |  sheet %d" % (self._eff(pl)[0] + 1) if pl else ""
+            self.bar_lbl.config(text="Copy %d of %d%s" % (self.sel_key[1] + 1, it["copies"], where),
+                                foreground="#1a73e8")
+        else:
+            self.bar_lbl.config(text="Tap a design on the sheet first", foreground="#555")
 
     # ---------- changing the selected design ----------
     def bump(self, key, delta):
@@ -2165,6 +2181,33 @@ class App(tk.Tk):
         sheet, x, y = self._eff(pl)
         self._set_manual(pl, x + dx * step, y + dy * step)
         return "break"
+
+    def send_sheet(self, d):
+        pl = self._pl_for(self.sel_key) if self.sel_key else None
+        if pl is None or self.out is None:
+            self.status.config(text="Select a design on the sheet first", foreground="#555")
+            return
+        cur_sheet = self._eff(pl)[0]
+        count = len(self.out)
+        new = count if d == "new" else cur_sheet + d
+        if new < 0:
+            self.status.config(text="This is already the first sheet", foreground="#555")
+            return
+        if new > count:
+            new = count
+        if new == cur_sheet:
+            return
+        if not self.manual:
+            for p in self.last_placements:
+                self.manual[p["key"]] = (p["sheet"], p["x"], p["y"])
+        _, x, y = self._eff(pl)
+        x = min(max(x, 0.0), max(self.last_paper[0] - pl["w"], 0.0))
+        y = min(max(y, 0.0), max(self.last_paper[1] - pl["h"], 0.0))
+        self.manual[pl["key"]] = (new, x, y)
+        self.preview_index = new
+        self.status.config(text="Moved to sheet %d. If it overlaps another design, move it with the buttons." % (new + 1),
+                           foreground="#555")
+        self.schedule()
 
     def reset_position(self):
         if self.sel_key and self.sel_key in self.manual:
