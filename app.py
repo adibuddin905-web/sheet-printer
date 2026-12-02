@@ -466,20 +466,20 @@ def design_size_mm(doc, page_index):
 _REUSE_OK = [True]
 
 
-def _show(page, rect, doc, pno, rot, cache):
+def _show(page, rect, doc, pno, rot, cache, keep=True):
     """Place a page. Newer PyMuPDF versions store the same source page once by
     themselves; older ones accept reuse_xref (used here when available)."""
     key = (id(doc), pno)
     xr = 0
     if _REUSE_OK[0]:
         try:
-            xr = page.show_pdf_page(rect, doc, pno, rotate=int(rot),
+            xr = page.show_pdf_page(rect, doc, pno, rotate=int(rot), keep_proportion=keep,
                                     reuse_xref=cache.get(key, 0))
         except TypeError:  # this PyMuPDF has no reuse_xref option
             _REUSE_OK[0] = False
-            xr = page.show_pdf_page(rect, doc, pno, rotate=int(rot))
+            xr = page.show_pdf_page(rect, doc, pno, rotate=int(rot), keep_proportion=keep)
     else:
-        xr = page.show_pdf_page(rect, doc, pno, rotate=int(rot))
+        xr = page.show_pdf_page(rect, doc, pno, rotate=int(rot), keep_proportion=keep)
     if isinstance(xr, int) and xr > 0:
         cache[key] = xr
 
@@ -521,21 +521,27 @@ NUP_GRIDS = {1: [(1, 1)], 2: [(2, 1), (1, 2)], 4: [(2, 2)], 6: [(2, 3), (3, 2)],
              9: [(3, 3)], 16: [(4, 4)]}
 
 
-def _nup_pack(sizes, s, n):
-    """'Pages per sheet': every sheet is cut into n equal cells; each design is scaled to fit its cell."""
+def _nup_pack(sizes, s, n, grid=None, enlarge=True):
+    """Every sheet is cut into equal cells. Pages per sheet: designs are scaled to fit their cell.
+    Manual grid: grid=(cols, rows); enlarge=False keeps real size (only shrinks if too big)."""
     uw = s["paper_w"] - 2 * s["margin"]
     uh = s["paper_h"] - 2 * s["margin"]
     rotation = s["rotation"]
 
     def fit(w, h, cw, ch):
         if rotation == "auto":
-            return max(min(cw / w, ch / h), min(cw / h, ch / w))
-        ow, oh = _orient(w, h, int(rotation))
-        return min(cw / ow, ch / oh)
+            sc = max(min(cw / w, ch / h), min(cw / h, ch / w))
+        else:
+            ow, oh = _orient(w, h, int(rotation))
+            sc = min(cw / ow, ch / oh)
+        return sc if enlarge else min(sc, 1.0)
 
+    if grid:
+        grids = [(int(grid[0]), int(grid[1]))]
+    else:
+        grids = [(c, -(-n // c)) for c in range(1, n + 1)]
+        grids = [(c, r) for (c, r) in grids if (r - 1) * c < n]  # no completely empty row
     best = None
-    grids = [(c, -(-n // c)) for c in range(1, n + 1)]
-    grids = [(c, r) for (c, r) in grids if (r - 1) * c < n]  # no completely empty row
     for (cols, rows) in grids:
         cw = (uw - (cols - 1) * s["gap_x"]) / cols
         ch = (uh - (rows - 1) * s["gap_y"]) / rows
@@ -545,9 +551,9 @@ def _nup_pack(sizes, s, n):
         if best is None or score > best[0]:
             best = (score, cols, rows, cw, ch)
     if best is None:
-        raise ValueError("Margins and gaps leave no room for %d pages per sheet" % n)
+        raise ValueError("Margins and gaps leave no room for that many designs on a sheet")
     _, cols, rows, cw, ch = best
-    per = n
+    per = max(min(n, cols * rows), 1)
     placements = []
     for i, (w, h) in enumerate(sizes):
         if rotation == "auto":
@@ -556,6 +562,8 @@ def _nup_pack(sizes, s, n):
             rot = int(rotation)
         ow, oh = _orient(w, h, rot)
         sc = min(cw / ow, ch / oh)
+        if not enlarge:
+            sc = min(sc, 1.0)
         pw, ph = ow * sc, oh * sc
         r, c = divmod(i % per, cols)
         placements.append({"idx": i, "sheet": i // per,
@@ -629,6 +637,49 @@ def _pack_buckets(sizes, owner, items, args):
     return placements, len(order)
 
 
+def fit_dims(it, dw, dh, uw, uh, rotation):
+    """Size (mm) of a design on the sheet, after the chosen size mode.
+    Returns (width, height, stretch). stretch is True only for a custom size with the lock off."""
+    mode = it.get("fit") or "original"
+    if mode == "page":
+        if rotation == "auto":
+            sc = max(min(uw / dw, uh / dh), min(uw / dh, uh / dw))
+        else:
+            ow, oh = _orient(dw, dh, int(rotation))
+            sc = min(uw / ow, uh / oh)
+        return dw * sc, dh * sc, False
+    if mode == "width":
+        ow = dw if rotation == "auto" else _orient(dw, dh, int(rotation))[0]
+        sc = uw / ow if ow > 0 else 1.0
+        return dw * sc, dh * sc, False
+    if mode == "custom" and it.get("cw") and it.get("ch"):
+        if it.get("lock", True):
+            return it["cw"], it["cw"] * dh / dw, False
+        return it["cw"], it["ch"], True
+    k = it.get("scale", 1.0)
+    return dw * k, dh * k, False
+
+
+def fill_count(it, s):
+    """How many copies of this design fit on one sheet."""
+    try:
+        if s.get("nup"):
+            return int(s["nup"])
+        if s.get("grid"):
+            return int(s["grid"][2])
+        uw = s["paper_w"] - 2 * s["margin"]
+        uh = s["paper_h"] - 2 * s["margin"]
+        w, h = eff_size(it)
+        dw, dh, _ = fit_dims(it, w, h, uw, uh, s["rotation"])
+        rot = s["rotation"]
+        if rot == "auto":
+            rot = best_rotation(s["paper_w"], s["paper_h"], s["margin"], dw, dh, s["gap_x"], s["gap_y"])
+        plan = plan_sheet(s["paper_w"], s["paper_h"], s["margin"], dw, dh, rot, s["gap_x"], s["gap_y"])
+        return max(plan["per_sheet"], 1)
+    except Exception:
+        return 1
+
+
 def compose_mix(items, s):
     """Many different designs on the same sheet(s)."""
     uw = s["paper_w"] - 2 * s["margin"]
@@ -636,12 +687,14 @@ def compose_mix(items, s):
     if uw <= 0 or uh <= 0:
         raise ValueError("Margins are bigger than the paper")
     rotation = s["rotation"]
-    sizes, owner, keys = [], [], []
+    cell_fit = bool(s.get("nup")) or (bool(s.get("grid")) and bool(s.get("grid_fit")))
+    sizes, owner, keys, stretch = [], [], [], {}
     shrunk = False
     for i, it in enumerate(items):
         dw, dh = eff_size(it)
-        k = 1.0 if s.get("nup") else it["scale"]
-        dw, dh = dw * k, dh * k
+        stretch[i] = False
+        if not cell_fit:
+            dw, dh, stretch[i] = fit_dims(it, dw, dh, uw, uh, rotation)
         if rotation == "auto":
             fit = max(min(uw / dw, uh / dh), min(uw / dh, uh / dw))
         else:
@@ -658,10 +711,13 @@ def compose_mix(items, s):
         raise ValueError("Set at least 1 copy for a design")
     args = (s["paper_w"], s["paper_h"], s["margin"], s["gap_x"], s["gap_y"], rotation,
             s["center"], s.get("arrange", "best"), s.get("limit", 0))
-    use_buckets = (not s.get("nup")) and any(
+    use_buckets = (not s.get("nup")) and (not s.get("grid")) and any(
         it.get("sheet") or (it.get("group") or "").strip() for it in items if int(it["copies"]) > 0)
     if s.get("nup"):
         placements, n_sheets = _nup_pack(sizes, s, int(s["nup"]))
+    elif s.get("grid"):
+        cols, rows, n = s["grid"]
+        placements, n_sheets = _nup_pack(sizes, s, n, (cols, rows), bool(s.get("grid_fit")))
     elif use_buckets:
         placements, n_sheets = _pack_buckets(sizes, owner, items, args)
     else:
@@ -672,11 +728,14 @@ def compose_mix(items, s):
         m = manual.get(pl["key"])
         if m:
             pl["sheet"], pl["x"], pl["y"] = m[0], m[1], m[2]
-    n_sheets = max(n_sheets, max(pl["sheet"] for pl in placements) + 1)
+    # draw order = layer order (higher layer is drawn later, so it is on top)
+    placements.sort(key=lambda pl: items[owner[pl["idx"]]].get("layer", 0))
+    n_sheets = max(max(pl["sheet"] for pl in placements) + 1, int(s.get("min_sheets", 0)))
     out = fitz.open()
     for _ in range(n_sheets):
         out.new_page(width=pt(s["paper_w"]), height=pt(s["paper_h"]))
     cache, keep, prepped = {}, [], {}
+    sheet_rot = s.get("sheet_rot") or {}
     for si in range(n_sheets):  # PyMuPDF: fetch each page fresh after all are created
         page = out[si]
         border = page.new_shape() if s.get("border") else None
@@ -690,7 +749,8 @@ def compose_mix(items, s):
                 prepped[oi] = prep_item(items[oi], s, keep)
             d_doc, d_no, quarter = prepped[oi]
             rect = fitz.Rect(pt(pl["x"]), pt(pl["y"]), pt(pl["x"] + pl["w"]), pt(pl["y"] + pl["h"]))
-            _show(page, rect, d_doc, d_no, (int(pl["rot"]) + quarter * rot_sign()) % 360, cache)
+            _show(page, rect, d_doc, d_no, (int(pl["rot"]) + quarter * rot_sign()) % 360, cache,
+                  not stretch.get(oi, False))
             if border is not None:
                 border.draw_rect(rect)
         if border is not None:
@@ -698,6 +758,8 @@ def compose_mix(items, s):
             border.commit()
         if s.get("crop_marks") and rects:
             _crop_marks(page, rects, s)
+        if sheet_rot.get(si):
+            page.set_rotation(int(sheet_rot[si]) % 360)  # turns the whole sheet (not the designs)
     return out, {"sheets": n_sheets, "placed": len(placements), "shrunk": shrunk,
                  "placements": placements}
 
@@ -724,7 +786,7 @@ def list_printers():
     return names, default
 
 
-def print_document(doc, printer_name, copies=1, title="Sheet Printer", max_dpi=600):
+def print_document(doc, printer_name, copies=1, title="Sheet Printer", max_dpi=600, pages=None):
     import win32con
     import win32ui
     from PIL import ImageWin
@@ -737,13 +799,16 @@ def print_document(doc, printer_name, copies=1, title="Sheet Printer", max_dpi=6
     phys_h = hdc.GetDeviceCaps(win32con.PHYSICALHEIGHT)
     off_x = hdc.GetDeviceCaps(win32con.PHYSICALOFFSETX)
     off_y = hdc.GetDeviceCaps(win32con.PHYSICALOFFSETY)
+    order = list(pages) if pages else list(range(len(doc)))
     hdc.StartDoc(title)
     try:
         for _ in range(max(int(copies), 1)):
-            for i in range(len(doc)):
+            for i in order:
                 with FITZ_LOCK:
                     pix = doc[i].get_pixmap(dpi=dpi, alpha=False)
                     img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                if (img.width > img.height) != (phys_w > phys_h):  # sheet turned: keep it undistorted
+                    img = img.rotate(90, expand=True)
                 hdc.StartPage()
                 ImageWin.Dib(img).draw(hdc.GetHandleOutput(),
                                        (-off_x, -off_y, -off_x + phys_w, -off_y + phys_h))
@@ -790,7 +855,7 @@ def check_latest():
     return tag, url, _ver(tag) > _ver(__version__)
 
 
-def download_and_replace(url):
+def download_and_replace(url, progress=None):
     if not getattr(sys, "frozen", False):
         raise RuntimeError("Auto-update only works in the installed .exe version.")
     exe = sys.executable
@@ -798,11 +863,16 @@ def download_and_replace(url):
     new_exe = os.path.join(tmp_dir, "SheetPrinter_new.exe")
     req = urllib.request.Request(url, headers={"User-Agent": "SheetPrinter"})
     with urllib.request.urlopen(req, timeout=120) as r, open(new_exe, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
         while True:
             chunk = r.read(1024 * 256)
             if not chunk:
                 break
             f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
     bat = os.path.join(tmp_dir, "update.bat")
     with open(bat, "w") as f:
         f.write("@echo off\r\n"
@@ -814,9 +884,6 @@ def download_and_replace(url):
     subprocess.Popen(["cmd", "/c", bat], creationflags=0x08000000)
 
 
-# ===========================================================================
-# The app window
-# ===========================================================================
 def clean_number(text):
     try:
         v = float(str(text).replace(",", "."))
@@ -1121,7 +1188,95 @@ class ScrollFrame(ttk.Frame):
         self.cv.yview_scroll(int(-delta / 120) or (-1 if delta > 0 else 1), "units")
 
 
-NO_TRACE = ("unit", "printer", "sheet_copies")
+SAVE_KEYS = ("preset", "orient", "paper_w", "paper_h", "margin", "gap_x", "gap_y", "rotation", "center",
+             "crop", "border", "border_w", "image_dpi", "mark_len", "mark_off", "unit", "arrange",
+             "invert_dpi", "pages", "limit", "nup", "layout", "grid_rows", "grid_cols", "grid_n",
+             "grid_fit", "printer", "quality")
+NO_TRACE = ("unit", "printer", "sheet_copies", "quality")
+FIT_MODES = {"Original size (use Size %)": "original", "Fit to page": "page",
+             "Fit to page width": "width", "Custom size": "custom"}
+FIT_NAMES = {v: k for k, v in FIT_MODES.items()}
+LAYOUTS = ("Automatic (real size)", "Pages per sheet", "Manual grid")
+QUALITY = {"Draft (150 dpi)": 150, "Normal (300 dpi)": 300, "High (600 dpi)": 600}
+
+
+def settings_file():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "SheetPrinter", "settings.json")
+
+
+def load_saved():
+    try:
+        with open(settings_file(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+class UpdateDialog(tk.Toplevel):
+    """Shows installed / latest version, then downloads with a progress bar."""
+
+    def __init__(self, app, tag, url):
+        super().__init__(app)
+        self.app, self.url = app, url
+        self.title("Update")
+        self.transient(app)
+        self.resizable(False, False)
+        pad = ttk.Frame(self, padding=18)
+        pad.pack()
+        ttk.Label(pad, text="Installed version:  v%s" % __version__).grid(row=0, column=0, sticky="w", pady=2)
+        ttk.Label(pad, text="Latest version:       %s" % tag, style="Head.TLabel").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Label(pad, foreground="#555", wraplength=340,
+                  text="The app will close, update itself and open again. Your settings are kept. "
+                       "Your files are never touched.").grid(row=2, column=0, sticky="w", pady=8)
+        self.bar = ttk.Progressbar(pad, length=340, mode="determinate", maximum=100)
+        self.bar.grid(row=3, column=0, pady=4)
+        self.msg = ttk.Label(pad, text="", foreground="#555")
+        self.msg.grid(row=4, column=0, sticky="w")
+        bf = ttk.Frame(pad)
+        bf.grid(row=5, column=0, sticky="e", pady=(10, 0))
+        self.close_btn = ttk.Button(bf, text="Not now", command=self.destroy)
+        self.close_btn.pack(side="right")
+        self.go_btn = ttk.Button(bf, text="Update now", style="Big.TButton", command=self.start)
+        self.go_btn.pack(side="right", padx=8)
+        if not url:
+            self.go_btn.state(["disabled"])
+            self.msg.config(text="No SheetPrinter.exe is attached to this release yet.", foreground="#b00020")
+        self.grab_set()
+
+    def progress(self, done, total):
+        def upd():
+            if total:
+                self.bar["value"] = done * 100.0 / total
+                self.msg.config(text="Downloading...  %.1f of %.1f MB" % (done / 1048576.0, total / 1048576.0))
+            else:
+                self.msg.config(text="Downloading...  %.1f MB" % (done / 1048576.0))
+        self.app.q.put(upd)
+
+    def start(self):
+        self.go_btn.state(["disabled"])
+        self.close_btn.state(["disabled"])
+        self.msg.config(text="Starting download...", foreground="#555")
+
+        def work():
+            try:
+                download_and_replace(self.url, self.progress)
+                self.app.q.put(self.finish)
+            except Exception as e:
+                err = str(e)
+                self.app.q.put(lambda: self.failed(err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish(self):
+        self.msg.config(text="Done. Restarting...")
+        self.app.save_settings()
+        self.app.destroy()
+        sys.exit(0)
+
+    def failed(self, err):
+        self.msg.config(text="Update failed: %s" % err, foreground="#b00020")
+        self.close_btn.state(["!disabled"])
 
 
 class App(tk.Tk):
@@ -1134,11 +1289,13 @@ class App(tk.Tk):
             self.state("zoomed")
         except tk.TclError:
             pass
+        saved = load_saved()
         self.q = queue.Queue()
         self.busy = False
         self.pending = False
         self.out = None
         self.preview_index = 0
+        self.preview_side = 1600
         self.preview_pil = None
         self._photo = None
         self._photo_src = None
@@ -1151,14 +1308,21 @@ class App(tk.Tk):
         self.items = []
         self._next_id = 1
         self.manual = {}            # hand-placed copies: (design id, copy no.) -> (sheet, x, y) in mm
+        self.min_sheets = 0         # blank sheets added by the user
+        self.sheet_rot = {}         # whole-sheet rotation: sheet index -> degrees
         self.last_placements = []
         self.last_paper = (210.0, 297.0)
+        self.last_margin = 10.0
+        self.zoom = 1.0
         self._view = None
         self._drag = None
-        self.sel_id = None
-        self.sel_key = None
+        self._tpress = None
+        self.sel_id = None          # main selected design
+        self.sel_ids = set()        # all selected designs
+        self.sel_key = None         # main selected copy
+        self.sel_keys = set()       # all selected copies
         self.mm_spins = []
-        self.adv_widgets = []
+        self.vis = []
         self.printers, self.default_printer = [], ""
 
         self.v = {}
@@ -1168,15 +1332,27 @@ class App(tk.Tk):
             ("center", "1"), ("crop", "1"), ("border", "0"), ("border_w", "0.3"),
             ("image_dpi", "300"), ("mark_len", "4"), ("mark_off", "1"), ("unit", "mm"),
             ("arrange", "Best fit (saves paper)"), ("invert_dpi", "300"), ("pages", "all"),
-            ("limit", "0"), ("printer", ""), ("sheet_copies", "1"), ("nup", "Off (real size)"),
+            ("limit", "0"), ("printer", ""), ("sheet_copies", "1"), ("nup", "4"),
+            ("layout", LAYOUTS[0]), ("grid_rows", "2"), ("grid_cols", "2"), ("grid_n", "0"),
+            ("grid_fit", "1"), ("quality", "Normal (300 dpi)"),
             ("d_copies", "1"), ("d_scale", "100"), ("d_angle", "0"), ("d_inv", "0"),
-            ("d_sheet", "Auto"), ("d_group", ""), ("d_step", "1"),
+            ("d_sheet", "Auto"), ("d_group", ""), ("d_step", "1"), ("d_fit", FIT_NAMES["original"]),
+            ("d_cw", "0"), ("d_ch", "0"), ("d_lock", "1"), ("d_fill", "0"), ("d_x", "0"), ("d_y", "0"),
         ]:
             self.v[name] = tk.StringVar(value=default)
+        for k in SAVE_KEYS:
+            if k in saved and k in self.v:
+                self.v[k].set(str(saved[k]))
+        if self.v["unit"].get() in UNITS:
+            self.unit = self.v["unit"].get()
+        else:
+            self.v["unit"].set("mm")
         for name, var in self.v.items():
             if name not in NO_TRACE and not name.startswith("d_"):
                 var.trace_add("write", lambda *a: self.schedule())
-        self.adv = tk.BooleanVar(value=False)
+        self.adv = tk.BooleanVar(value=bool(saved.get("adv", False)))
+        self.mode = tk.StringVar(value=saved.get("mode") if saved.get("mode") in ("mix", "repeat") else "mix")
+        self.show_sizes = tk.BooleanVar(value=True)
 
         self._style()
         self._build_ui()
@@ -1187,8 +1363,27 @@ class App(tk.Tk):
         self.bind("<Control-o>", lambda e: self.add_files())
         self.bind("<Control-p>", lambda e: self.do_print())
         self.bind("<Control-s>", lambda e: self.save_pdf())
+        self.bind("<Control-d>", lambda e: self.duplicate_item())
+        self.bind("<Control-0>", lambda e: self.zoom_to(1.0))
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(40, self._poll)
         self.after(1500, lambda: self.check_update(silent=True))
+
+    # ---------- settings kept between runs ----------
+    def save_settings(self):
+        try:
+            data = {k: self.v[k].get() for k in SAVE_KEYS}
+            data["adv"] = bool(self.adv.get())
+            data["mode"] = self.mode.get()
+            os.makedirs(os.path.dirname(settings_file()), exist_ok=True)
+            with open(settings_file(), "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception:
+            pass
+
+    def on_close(self):
+        self.save_settings()
+        self.destroy()
 
     # ---------- look ----------
     def _style(self):
@@ -1204,6 +1399,14 @@ class App(tk.Tk):
         while w is not None:
             if isinstance(w, ScrollFrame):
                 w.scroll(e.delta)
+                return
+            if w is self.canvas:
+                if e.state & 0x0004:  # Ctrl + scroll = zoom
+                    self.zoom_to(self.zoom * (1.15 if e.delta > 0 else 1 / 1.15))
+                elif e.state & 0x0001:
+                    self.canvas.xview_scroll(-1 if e.delta > 0 else 1, "units")
+                else:
+                    self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
                 return
             w = getattr(w, "master", None)
 
@@ -1227,7 +1430,8 @@ class App(tk.Tk):
             self.v[key].set(clean_number(self.v[key].get()))
             if cmd:
                 cmd()
-        sp = ttk.Spinbox(parent, textvariable=self.v[key], from_=lo, to=hi, increment=step,
+        inc = step / UNITS[self.unit] if kind == "mm" else step
+        sp = ttk.Spinbox(parent, textvariable=self.v[key], from_=lo, to=hi, increment=inc,
                          width=width, format=fmt, command=on_arrow)
         if cmd:
             sp.bind("<Return>", lambda e: cmd())
@@ -1236,23 +1440,35 @@ class App(tk.Tk):
             self.mm_spins.append((sp, step))
         return sp
 
-    def _adv(self, widget):
-        self.adv_widgets.append(widget)
+    def _vis(self, widget, pred):
+        """Show the widget only while pred() is true."""
+        self.vis.append((widget, pred))
         return widget
 
-    def apply_adv(self):
-        for w in self.adv_widgets:
-            if self.adv.get():
-                w.grid()
-            else:
-                w.grid_remove()
+    def update_visibility(self):
+        for w, pred in self.vis:
+            try:
+                if pred():
+                    w.grid()
+                else:
+                    w.grid_remove()
+            except tk.TclError:
+                pass
 
     # ---------- screen ----------
     def _build_ui(self):
+        adv = lambda: self.adv.get()
+        mix = lambda: self.mode.get() == "mix"
         top = ttk.Frame(self, padding=(8, 6))
         top.pack(side="top", fill="x")
         ttk.Button(top, text="+  Add designs", command=self.add_files).pack(side="left")
-        ttk.Label(top, text="Paper").pack(side="left", padx=(18, 4))
+        mf = ttk.Frame(top)
+        mf.pack(side="left", padx=14)
+        ttk.Radiobutton(mf, text="One design repeated", variable=self.mode, value="repeat",
+                        command=self.apply_mode).pack(side="left", padx=4)
+        ttk.Radiobutton(mf, text="Many designs", variable=self.mode, value="mix",
+                        command=self.apply_mode).pack(side="left", padx=4)
+        ttk.Label(top, text="Paper").pack(side="left", padx=(8, 4))
         pc = ttk.Combobox(top, textvariable=self.v["preset"], values=list(PAPER_SIZES),
                           width=9, state="readonly")
         pc.pack(side="left")
@@ -1265,7 +1481,7 @@ class App(tk.Tk):
         ttk.Button(top, text="Save PDF", command=self.save_pdf).pack(side="right", padx=6)
         ttk.Button(top, text="Update", command=lambda: self.check_update(False)).pack(side="right")
         ttk.Checkbutton(top, text="Advanced", variable=self.adv,
-                        command=self.apply_adv).pack(side="right", padx=14)
+                        command=self.update_visibility).pack(side="right", padx=14)
 
         self.status = ttk.Label(self, text="Click '+ Add designs' to start", anchor="w",
                                 padding=(10, 5), foreground="#555")
@@ -1275,12 +1491,12 @@ class App(tk.Tk):
         body.pack(fill="both", expand=True)
 
         # --- left: the designs
-        left = ttk.LabelFrame(body, text="Designs", padding=6)
-        left.pack(side="left", fill="y", padx=(8, 4), pady=(0, 6))
-        tf = ttk.Frame(left)
+        self.left = ttk.LabelFrame(body, text="Designs", padding=6)
+        self.left.pack(side="left", fill="y", padx=(8, 4), pady=(0, 6))
+        tf = ttk.Frame(self.left)
         tf.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(tf, columns=("n", "place"), show="tree headings",
-                                 height=10, selectmode="browse")
+                                 height=10, selectmode="extended")
         self.tree.heading("#0", text="Design")
         self.tree.heading("n", text="Copies")
         self.tree.heading("place", text="Sheet")
@@ -1293,14 +1509,19 @@ class App(tk.Tk):
         sb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Delete>", lambda e: self.remove_item())
-        bf = ttk.Frame(left)
+        self.tree.bind("<Control-a>", lambda e: (self.select_all(), "break")[1])
+        self.tree.bind("<ButtonPress-1>", self._tree_press, add="+")
+        self.tree.bind("<ButtonRelease-1>", self._tree_release, add="+")
+        bf = ttk.Frame(self.left)
         bf.pack(fill="x", pady=(6, 0))
         for i, (text, cmd) in enumerate((("Order up", self.move_up), ("Order down", self.move_down),
-                                         ("Duplicate", self.duplicate_item), ("Remove", self.remove_item))):
+                                         ("Duplicate", self.duplicate_item), ("Remove", self.remove_item),
+                                         ("Select all", self.select_all), ("Remove all", self.clear_items))):
             ttk.Button(bf, text=text, command=cmd).grid(row=i // 2, column=i % 2, sticky="we", padx=2, pady=2)
         bf.columnconfigure(0, weight=1)
         bf.columnconfigure(1, weight=1)
-        ttk.Button(left, text="Remove all", command=self.clear_items).pack(fill="x", padx=2)
+        ttk.Label(self.left, foreground="#555", wraplength=250,
+                  text="Ctrl+click or Shift+click selects several. Drag a row to reorder.").pack(anchor="w", pady=(4, 0))
 
         # --- right: settings in two tabs
         self.nb = ttk.Notebook(body)
@@ -1309,36 +1530,56 @@ class App(tk.Tk):
         self.sf_page = ScrollFrame(self.nb)
         self.nb.add(self.sf_design, text="Selected design")
         self.nb.add(self.sf_page, text="Page")
-        self._design_tab(self.sf_design.inner)
-        self._page_tab(self.sf_page.inner)
+        self._design_tab(self.sf_design.inner, adv, mix)
+        self._page_tab(self.sf_page.inner, adv, mix)
 
         # --- middle: the sheet
-        mid = ttk.Frame(body)
-        mid.pack(side="left", fill="both", expand=True, pady=(0, 6))
+        self.mid = ttk.Frame(body)
+        self.mid.pack(side="left", fill="both", expand=True, pady=(0, 6))
+        mid = self.mid
         nav = ttk.Frame(mid)
         nav.pack(fill="x")
-        ttk.Button(nav, text="\u25c0  Previous sheet", command=lambda: self.nav(-1)).pack(side="left")
+        ttk.Button(nav, text="◀  Previous sheet", command=lambda: self.nav(-1)).pack(side="left")
         self.page_lbl = ttk.Label(nav, text="Sheet - / -", style="Head.TLabel")
         self.page_lbl.pack(side="left", padx=14)
-        ttk.Button(nav, text="Next sheet  \u25b6", command=lambda: self.nav(1)).pack(side="left")
-        self.canvas = tk.Canvas(mid, bg="#d9d9d9", highlightthickness=0, takefocus=1)
-        self.canvas.pack(fill="both", expand=True, pady=(6, 0))
+        ttk.Button(nav, text="Next sheet  ▶", command=lambda: self.nav(1)).pack(side="left")
+        ttk.Button(nav, text="Fit", width=5, command=lambda: self.zoom_to(1.0)).pack(side="right")
+        ttk.Button(nav, text="Zoom +", command=lambda: self.zoom_to(self.zoom * 1.25)).pack(side="right", padx=4)
+        ttk.Button(nav, text="Zoom −", command=lambda: self.zoom_to(self.zoom / 1.25)).pack(side="right")
+        ttk.Checkbutton(nav, text="Show sizes", variable=self.show_sizes,
+                        command=self.draw_preview).pack(side="right", padx=10)
+        sh = ttk.Frame(mid)
+        sh.pack(fill="x", pady=(4, 0))
+        ttk.Label(sh, text="This sheet:", foreground="#555").pack(side="left")
+        for text, cmd in (("Add blank sheet", self.sheet_add), ("Duplicate", self.sheet_duplicate),
+                          ("Delete", self.sheet_delete), ("◀ Move earlier", lambda: self.sheet_move(-1)),
+                          ("Move later ▶", lambda: self.sheet_move(1)), ("Rotate sheet", self.sheet_rotate)):
+            ttk.Button(sh, text=text, command=cmd).pack(side="left", padx=2)
+        cf = ttk.Frame(mid)
+        cf.pack(fill="both", expand=True, pady=(6, 0))
+        self.canvas = tk.Canvas(cf, bg="#d9d9d9", highlightthickness=0, takefocus=1)
+        vb = ttk.Scrollbar(cf, orient="vertical", command=self.canvas.yview)
+        hb = ttk.Scrollbar(cf, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=vb.set, xscrollcommand=hb.set)
+        vb.pack(side="right", fill="y")
+        hb.pack(side="bottom", fill="x")
+        self.canvas.pack(side="left", fill="both", expand=True)
         bar = ttk.LabelFrame(mid, text="Selected design", padding=6)
         bar.pack(fill="x", pady=(6, 0))
         self.bar_lbl = ttk.Label(bar, text="Tap a design on the sheet first", foreground="#555", width=26)
         self.bar_lbl.pack(side="left")
         mv = ttk.Frame(bar)
         mv.pack(side="left", padx=10)
-        for text, dx, dy in (("\u25b2 Up", 0, -1), ("\u25bc Down", 0, 1), ("\u25c0 Left", -1, 0), ("\u25b6 Right", 1, 0)):
+        for text, dx, dy in (("▲ Up", 0, -1), ("▼ Down", 0, 1), ("◀ Left", -1, 0), ("▶ Right", 1, 0)):
             ttk.Button(mv, text=text, width=8, command=lambda a=dx, b=dy: self.nudge(a, b)).pack(side="left", padx=2)
         ttk.Label(bar, text="Step").pack(side="left", padx=(8, 2))
         self.spin(bar, "d_step", 0.5, "float", 0.1, 100, width=5).pack(side="left")
         ttk.Label(bar, text="mm").pack(side="left", padx=(2, 12))
-        for text, d in (("\u25c0 To previous sheet", -1), ("To next sheet \u25b6", 1), ("To a new sheet", "new")):
+        for text, d in (("◀ To previous sheet", -1), ("To next sheet ▶", 1), ("To a new sheet", "new")):
             ttk.Button(bar, text=text, command=lambda d=d: self.send_sheet(d)).pack(side="left", padx=2)
         ttk.Label(mid, foreground="#555",
-                  text="Tap a design on the sheet to select it. Arrow keys move it (hold Shift for bigger steps), "
-                       "or use the arrow buttons on the right.").pack(anchor="w", pady=(4, 0))
+                  text="Tap a design to select it (Ctrl+click adds more). Arrow keys move it (Shift = bigger steps). "
+                       "Ctrl + scroll zooms.").pack(anchor="w", pady=(4, 0))
         self.canvas.bind("<Configure>", lambda e: self.draw_soon())
         self.canvas.bind("<ButtonPress-1>", self.drag_press)
         self.canvas.bind("<B1-Motion>", self.drag_move)
@@ -1346,22 +1587,27 @@ class App(tk.Tk):
         for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
             self.canvas.bind("<%s>" % key, lambda e, a=dx, b=dy: self.nudge(a, b))
             self.canvas.bind("<Shift-%s>" % key, lambda e, a=dx, b=dy: self.nudge(a * 5, b * 5))
-        self.apply_adv()
+        self.apply_mode()
         self.draw_preview()
 
-    def _design_tab(self, p):
+    def _design_tab(self, p, adv, mix):
         p.columnconfigure(1, weight=1)
+        V = self._vis
         self.d_title = ttk.Label(p, text="Select a design (tap it on the sheet or in the list)",
                                  style="Head.TLabel", wraplength=270)
         self.d_title.grid(row=0, column=0, columnspan=3, sticky="w")
         self.d_size_lbl = ttk.Label(p, text="", foreground="#555")
         self.d_size_lbl.grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 8))
         r = 2
-        ttk.Label(p, text="Put on sheet", style="Head.TLabel").grid(row=r, column=0, sticky="w", pady=3)
+        l1 = ttk.Label(p, text="Put on sheet", style="Head.TLabel")
+        l1.grid(row=r, column=0, sticky="w", pady=3)
         self.d_sheet_cb = ttk.Combobox(p, textvariable=self.v["d_sheet"], width=8,
                                        values=["Auto"] + [str(i) for i in range(1, 21)])
         self.d_sheet_cb.grid(row=r, column=1, sticky="w")
-        ttk.Label(p, text="(Auto = app decides)", foreground="#555").grid(row=r, column=2, sticky="w", padx=4)
+        l2 = ttk.Label(p, text="(Auto = app decides)", foreground="#555")
+        l2.grid(row=r, column=2, sticky="w", padx=4)
+        for w in (l1, self.d_sheet_cb, l2):
+            V(w, mix)
         self.d_sheet_cb.bind("<<ComboboxSelected>>", lambda e: self.apply_design())
         self.d_sheet_cb.bind("<Return>", lambda e: self.apply_design())
         self.d_sheet_cb.bind("<FocusOut>", lambda e: self.apply_design())
@@ -1369,29 +1615,67 @@ class App(tk.Tk):
         ttk.Label(p, text="Copies").grid(row=r, column=0, sticky="w", pady=3)
         cf = ttk.Frame(p)
         cf.grid(row=r, column=1, columnspan=2, sticky="w")
-        ttk.Button(cf, text="\u2212", width=3, command=lambda: self.bump("d_copies", -1)).pack(side="left")
+        ttk.Button(cf, text="−", width=3, command=lambda: self.bump("d_copies", -1)).pack(side="left")
         self.spin(cf, "d_copies", 1, "int", 0, 100000, width=6, cmd=self.apply_design).pack(side="left", padx=3)
         ttk.Button(cf, text="+", width=3, command=lambda: self.bump("d_copies", 1)).pack(side="left")
-        ttk.Button(cf, text="Fill the sheet", command=self.fill_sheet).pack(side="left", padx=8)
         r += 1
-        ttk.Label(p, text="Size %").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Checkbutton(p, text="Auto Fill (as many copies as fit on a sheet)", variable=self.v["d_fill"],
+                        onvalue="1", offvalue="0", command=self.apply_design).grid(
+            row=r, column=0, columnspan=3, sticky="w")
+        r += 1
+        ttk.Label(p, text="Size").grid(row=r, column=0, sticky="w", pady=(8, 3))
+        fc = ttk.Combobox(p, textvariable=self.v["d_fit"], values=list(FIT_MODES), width=24, state="readonly")
+        fc.grid(row=r, column=1, columnspan=2, sticky="w", pady=(8, 3))
+        fc.bind("<<ComboboxSelected>>", lambda e: (self.apply_design(), self.update_visibility()))
+        r += 1
+        fo = ttk.Label(p, text="Size %")
+        fo.grid(row=r, column=0, sticky="w", pady=3)
         sf = ttk.Frame(p)
         sf.grid(row=r, column=1, columnspan=2, sticky="w")
         self.spin(sf, "d_scale", 5, "int", 1, 5000, width=6, cmd=self.apply_design).pack(side="left")
         ttk.Label(sf, text="(100 = real size)", foreground="#555").pack(side="left", padx=6)
+        isorig = lambda: self.v["d_fit"].get() == FIT_NAMES["original"]
+        V(fo, isorig)
+        V(sf, isorig)
         r += 1
-        ttk.Label(p, text="Turn").grid(row=r, column=0, sticky="w", pady=3)
+        iscust = lambda: self.v["d_fit"].get() == FIT_NAMES["custom"]
+        cw_l = ttk.Label(p, text="Width")
+        cw_l.grid(row=r, column=0, sticky="w", pady=3)
+        cw = ttk.Frame(p)
+        cw.grid(row=r, column=1, columnspan=2, sticky="w")
+        self.spin(cw, "d_cw", 1, "mm", 0.1, width=8, cmd=self.apply_design).pack(side="left")
+        self.d_unit1 = ttk.Label(cw, text=self.unit)
+        self.d_unit1.pack(side="left", padx=4)
+        V(cw_l, iscust)
+        V(cw, iscust)
+        r += 1
+        ch_l = ttk.Label(p, text="Height")
+        ch_l.grid(row=r, column=0, sticky="w", pady=3)
+        chf = ttk.Frame(p)
+        chf.grid(row=r, column=1, columnspan=2, sticky="w")
+        self.spin(chf, "d_ch", 1, "mm", 0.1, width=8, cmd=self.apply_design).pack(side="left")
+        self.d_unit2 = ttk.Label(chf, text=self.unit)
+        self.d_unit2.pack(side="left", padx=4)
+        V(ch_l, iscust)
+        V(chf, iscust)
+        r += 1
+        lk = ttk.Checkbutton(p, text="Lock aspect ratio (never stretch)", variable=self.v["d_lock"],
+                             onvalue="1", offvalue="0", command=self.apply_design)
+        lk.grid(row=r, column=0, columnspan=3, sticky="w")
+        V(lk, iscust)
+        r += 1
+        ttk.Label(p, text="Turn").grid(row=r, column=0, sticky="w", pady=(8, 3))
         tf = ttk.Frame(p)
-        tf.grid(row=r, column=1, columnspan=2, sticky="w")
-        for text, d in (("\u21ba 90\u00b0", -90), ("\u21bb 90\u00b0", 90), ("180\u00b0", 180)):
+        tf.grid(row=r, column=1, columnspan=2, sticky="w", pady=(8, 3))
+        for text, d in (("↺ 90°", -90), ("↻ 90°", 90), ("180°", 180)):
             ttk.Button(tf, text=text, width=7, command=lambda d=d: self.turn(d)).pack(side="left", padx=2)
         r += 1
         lab = ttk.Label(p, text="Any angle")
         lab.grid(row=r, column=0, sticky="w", pady=3)
         sp = self.spin(p, "d_angle", 1, "float", -360, 360, width=7, cmd=self.apply_design)
         sp.grid(row=r, column=1, sticky="w")
-        self._adv(lab)
-        self._adv(sp)
+        V(lab, adv)
+        V(sp, adv)
         r += 1
         ttk.Button(p, text="Crop this design...", command=self.crop_item).grid(
             row=r, column=0, columnspan=3, sticky="we", pady=(8, 2))
@@ -1407,22 +1691,35 @@ class App(tk.Tk):
         self.d_areas = ttk.Label(p, text="", foreground="#555")
         self.d_areas.grid(row=r, column=0, columnspan=3, sticky="w")
         r += 1
-        ttk.Separator(p).grid(row=r, column=0, columnspan=3, sticky="we", pady=8)
+        sep = ttk.Separator(p)
+        sep.grid(row=r, column=0, columnspan=3, sticky="we", pady=8)
         r += 1
-        ttk.Label(p, text="Keep together\n(group name)").grid(row=r, column=0, sticky="w", pady=3)
+        gl = ttk.Label(p, text="Keep together\n(group name)")
+        gl.grid(row=r, column=0, sticky="w", pady=3)
         ge = ttk.Entry(p, textvariable=self.v["d_group"], width=10)
         ge.grid(row=r, column=1, sticky="w")
         ge.bind("<Return>", lambda e: self.apply_design())
         ge.bind("<FocusOut>", lambda e: self.apply_design())
+        V(gl, mix)
+        V(ge, mix)
         r += 1
-        ttk.Label(p, foreground="#555", wraplength=270,
-                  text="Designs with the same group name always go on the same sheet. "
-                       "'Auto' lets the app choose the sheet.").grid(row=r, column=0, columnspan=3, sticky="w")
+        gh = ttk.Label(p, foreground="#555", wraplength=270,
+                       text="Designs with the same group name always go on the same sheet.")
+        gh.grid(row=r, column=0, columnspan=3, sticky="w")
+        V(gh, mix)
         r += 1
         ttk.Separator(p).grid(row=r, column=0, columnspan=3, sticky="we", pady=8)
         r += 1
-        self.d_copy_lbl = ttk.Label(p, text="Move on the sheet", style="Head.TLabel")
+        self.d_copy_lbl = ttk.Label(p, text="Position on the sheet", style="Head.TLabel")
         self.d_copy_lbl.grid(row=r, column=0, columnspan=3, sticky="w")
+        r += 1
+        xl = ttk.Frame(p)
+        xl.grid(row=r, column=0, columnspan=3, sticky="w", pady=3)
+        ttk.Label(xl, text="X").pack(side="left")
+        self.spin(xl, "d_x", 1, "float", 0, 5000, width=7, cmd=self.apply_position).pack(side="left", padx=(2, 10))
+        ttk.Label(xl, text="Y").pack(side="left")
+        self.spin(xl, "d_y", 1, "float", 0, 5000, width=7, cmd=self.apply_position).pack(side="left", padx=2)
+        ttk.Label(xl, text="mm").pack(side="left", padx=4)
         r += 1
         ttk.Label(p, foreground="#555", wraplength=270,
                   text="Use the Up / Down / Left / Right and sheet buttons under the sheet picture.").grid(
@@ -1431,9 +1728,16 @@ class App(tk.Tk):
         ttk.Button(p, text="Back to automatic position", command=self.reset_position).grid(
             row=r, column=0, columnspan=3, sticky="we", pady=(6, 2))
         r += 1
-        ttk.Separator(p).grid(row=r, column=0, columnspan=3, sticky="we", pady=8)
+        lf = ttk.Frame(p)
+        lf.grid(row=r, column=0, columnspan=3, sticky="we", pady=2)
+        ttk.Button(lf, text="Bring to front", command=lambda: self.layer(1)).pack(side="left", padx=2)
+        ttk.Button(lf, text="Send to back", command=lambda: self.layer(-1)).pack(side="left", padx=2)
         r += 1
-        ttk.Label(p, text="All designs", style="Head.TLabel").grid(row=r, column=0, columnspan=3, sticky="w")
+        sep2 = ttk.Separator(p)
+        sep2.grid(row=r, column=0, columnspan=3, sticky="we", pady=8)
+        r += 1
+        h = ttk.Label(p, text="All designs", style="Head.TLabel")
+        h.grid(row=r, column=0, columnspan=3, sticky="w")
         r += 1
         al = ttk.Frame(p)
         al.grid(row=r, column=0, columnspan=3, sticky="w")
@@ -1444,35 +1748,40 @@ class App(tk.Tk):
         al2.grid(row=r, column=0, columnspan=3, sticky="w", pady=(4, 0))
         ttk.Button(al2, text="Same size % for all", command=self.all_scale).pack(side="left", padx=2)
         ttk.Button(al2, text="Reset all positions", command=self.reset_arrangement).pack(side="left", padx=2)
+        for w in (sep2, h, al, al2):
+            V(w, mix)
 
-    def _page_tab(self, p):
+    def _page_tab(self, p, adv, mix):
         p.columnconfigure(1, weight=1)
+        V = self._vis
         r = 0
+        self.unit_lbls = []
 
-        def head(text):
+        def head(text, pred=None):
             nonlocal r
-            ttk.Label(p, text=text, style="Head.TLabel").grid(row=r, column=0, columnspan=3, sticky="w", pady=(8, 2))
+            h = ttk.Label(p, text=text, style="Head.TLabel")
+            h.grid(row=r, column=0, columnspan=3, sticky="w", pady=(8, 2))
+            if pred:
+                V(h, pred)
             r += 1
 
-        def num(text, key, step, kind="int", lo=0, hi=100000, adv=False, unit=False):
+        def num(text, key, step, kind="int", lo=0, hi=100000, pred=None, unit=False):
             nonlocal r
             lab = ttk.Label(p, text=text)
             lab.grid(row=r, column=0, sticky="w", pady=3)
             sp = self.spin(p, key, step, kind, lo, hi)
             sp.grid(row=r, column=1, sticky="w")
-            ul = None
+            ws = [lab, sp]
             if unit:
-                ul = ttk.Label(p, text="mm")
+                ul = ttk.Label(p, text=self.unit)
                 ul.grid(row=r, column=2, sticky="w", padx=4)
                 self.unit_lbls.append(ul)
-            if adv:
-                self._adv(lab)
-                self._adv(sp)
-                if ul is not None:
-                    self._adv(ul)
+                ws.append(ul)
+            if pred:
+                for w in ws:
+                    V(w, pred)
             r += 1
 
-        self.unit_lbls = []
         head("Paper")
         num("Width", "paper_w", 1, "mm", 1, unit=True)
         num("Height", "paper_h", 1, "mm", 1, unit=True)
@@ -1480,19 +1789,48 @@ class App(tk.Tk):
         num("Page margin", "margin", 1, "mm", unit=True)
         num("Gap sideways", "gap_x", 1, "mm", unit=True)
         num("Gap up / down", "gap_y", 1, "mm", unit=True)
-        head("Arrangement")
-        ttk.Label(p, text="Pages per sheet").grid(row=r, column=0, sticky="w", pady=3)
-        ttk.Combobox(p, textvariable=self.v["nup"], values=["Off (real size)", "1", "2", "4", "6", "9", "16"],
-                     width=14).grid(row=r, column=1, columnspan=2, sticky="w")
+        head("Arrangement", mix)
+        isauto = lambda: self.mode.get() == "mix" and self.v["layout"].get() == LAYOUTS[0]
+        ispps = lambda: self.mode.get() == "mix" and self.v["layout"].get() == LAYOUTS[1]
+        isgrid = lambda: self.mode.get() == "mix" and self.v["layout"].get() == LAYOUTS[2]
+        l = ttk.Label(p, text="Layout")
+        l.grid(row=r, column=0, sticky="w", pady=3)
+        lc = ttk.Combobox(p, textvariable=self.v["layout"], values=list(LAYOUTS), width=22, state="readonly")
+        lc.grid(row=r, column=1, columnspan=2, sticky="w")
+        lc.bind("<<ComboboxSelected>>", lambda e: (self.update_visibility(), self.schedule()))
+        V(l, mix)
+        V(lc, mix)
         r += 1
-        ttk.Label(p, foreground="#555", wraplength=270,
-                  text="Off = real size. Pick a number from the list or TYPE any number (like 8 or 12): "
-                       "each sheet is split into that many equal parts and every design is "
-                       "scaled to fit its part. Size % and Put on sheet are ignored then.").grid(row=r, column=0, columnspan=3, sticky="w")
+        l = ttk.Label(p, text="Pages per sheet")
+        l.grid(row=r, column=0, sticky="w", pady=3)
+        nc = ttk.Combobox(p, textvariable=self.v["nup"], values=["1", "2", "4", "6", "9", "16"], width=8)
+        nc.grid(row=r, column=1, sticky="w")
+        hh = ttk.Label(p, foreground="#555", wraplength=270,
+                       text="Pick a number or type any number (like 8 or 12). Every design is scaled to "
+                            "fit its part of the sheet. Size % and Put on sheet are ignored.")
+        hh.grid(row=r + 1, column=0, columnspan=3, sticky="w")
+        for w in (l, nc, hh):
+            V(w, ispps)
+        r += 2
+        for text, key in (("Rows", "grid_rows"), ("Columns", "grid_cols"), ("Designs per sheet (0 = all cells)", "grid_n")):
+            l = ttk.Label(p, text=text)
+            l.grid(row=r, column=0, sticky="w", pady=3)
+            sp = self.spin(p, key, 1, "int", 0 if key == "grid_n" else 1, 100, width=6)
+            sp.grid(row=r, column=1, sticky="w")
+            V(l, isgrid)
+            V(sp, isgrid)
+            r += 1
+        gc = ttk.Checkbutton(p, text="Scale designs to fit their cells", variable=self.v["grid_fit"],
+                             onvalue="1", offvalue="0")
+        gc.grid(row=r, column=0, columnspan=3, sticky="w")
+        V(gc, isgrid)
         r += 1
-        ttk.Label(p, text="Order").grid(row=r, column=0, sticky="w", pady=3)
-        ttk.Combobox(p, textvariable=self.v["arrange"], values=list(ARRANGE_MODES), width=22,
-                     state="readonly").grid(row=r, column=1, columnspan=2, sticky="w")
+        l = ttk.Label(p, text="Order")
+        l.grid(row=r, column=0, sticky="w", pady=3)
+        oc = ttk.Combobox(p, textvariable=self.v["arrange"], values=list(ARRANGE_MODES), width=22, state="readonly")
+        oc.grid(row=r, column=1, columnspan=2, sticky="w")
+        V(l, isauto)
+        V(oc, isauto)
         r += 1
         ttk.Label(p, text="Turn to fit").grid(row=r, column=0, sticky="w", pady=3)
         rf = ttk.Frame(p)
@@ -1511,30 +1849,45 @@ class App(tk.Tk):
         ttk.Checkbutton(p, text="Border around each design", variable=self.v["border"], onvalue="1",
                         offvalue="0").grid(row=r, column=0, columnspan=3, sticky="w", pady=2)
         r += 1
-        h = ttk.Label(p, text="More settings", style="Head.TLabel")
-        h.grid(row=r, column=0, columnspan=3, sticky="w", pady=(10, 2))
-        self._adv(h)
-        r += 1
-        num("Border thickness", "border_w", 0.1, "mm", adv=True, unit=True)
-        num("Crop mark length", "mark_len", 1, "mm", adv=True, unit=True)
-        num("Crop mark distance", "mark_off", 0.5, "mm", adv=True, unit=True)
-        num("Image DPI", "image_dpi", 10, "int", 1, 2400, adv=True)
-        num("Invert / angle quality (DPI)", "invert_dpi", 50, "int", 72, 1200, adv=True)
-        num("Designs per row (0 = auto)", "limit", 1, "int", 0, 1000, adv=True)
+        head("More settings", adv)
+        num("Border thickness", "border_w", 0.1, "mm", pred=adv, unit=True)
+        num("Crop mark length", "mark_len", 1, "mm", pred=adv, unit=True)
+        num("Crop mark distance", "mark_off", 0.5, "mm", pred=adv, unit=True)
+        num("Image DPI", "image_dpi", 10, "int", 1, 2400, pred=adv)
+        num("Invert / angle quality (DPI)", "invert_dpi", 50, "int", 72, 1200, pred=adv)
+        num("Designs per row (0 = auto)", "limit", 1, "int", 0, 1000,
+            pred=lambda: self.adv.get() and self.mode.get() == "mix")
         lab = ttk.Label(p, text="Units")
         lab.grid(row=r, column=0, sticky="w", pady=3)
         cb = ttk.Combobox(p, textvariable=self.v["unit"], values=list(UNITS), width=8, state="readonly")
         cb.grid(row=r, column=1, sticky="w")
         cb.bind("<<ComboboxSelected>>", lambda e: self.change_unit())
-        self._adv(lab)
-        self._adv(cb)
+        V(lab, adv)
+        V(cb, adv)
         r += 1
         lab = ttk.Label(p, text="Pages to add (all / 1,3-5)")
         lab.grid(row=r, column=0, sticky="w", pady=3)
         en = ttk.Entry(p, textvariable=self.v["pages"], width=10)
         en.grid(row=r, column=1, sticky="w")
-        self._adv(lab)
-        self._adv(en)
+        V(lab, adv)
+        V(en, adv)
+
+    # ---------- modes ----------
+    def apply_mode(self):
+        repeat = self.mode.get() == "repeat"
+        if repeat:
+            self.left.pack_forget()
+            self.nb.tab(self.sf_design, text="Design")
+            if len(self.items) > 1:
+                self.status.config(text="One design repeated uses the first design in your list. "
+                                        "Switch back to 'Many designs' to see them all.", foreground="#555")
+        else:
+            self.left.pack(side="left", fill="y", padx=(8, 4), pady=(0, 6), before=self.nb)
+            self.nb.tab(self.sf_design, text="Selected design")
+        if repeat and self.items and self.sel_id != self.items[0]["id"]:
+            self.select_item(self.items[0]["id"])
+        self.update_visibility()
+        self.schedule()
 
     # ---------- units / paper ----------
     def f(self, name):
@@ -1559,11 +1912,12 @@ class App(tk.Tk):
                 continue
             self.v[name].set(clean_number(val_mm / UNITS[new]))
         self.unit = new
-        for ul in self.unit_lbls:
+        for ul in self.unit_lbls + [self.d_unit1, self.d_unit2]:
             ul.config(text=new)
         for sp, step_mm in self.mm_spins:
             sp.configure(increment=step_mm / UNITS[new])
         self._muting = False
+        self.load_props(self.cur())
         self.schedule()
 
     def apply_preset(self):
@@ -1609,12 +1963,10 @@ class App(tk.Tk):
 
     def _nup(self):
         txt = self.v["nup"].get().strip()
-        if txt == "" or txt.lower().startswith("off"):
-            return 0
         try:
             n = int(float(txt))
         except ValueError:
-            raise ValueError("Pages per sheet must be a number, for example 4, 8 or 12 (or Off)")
+            raise ValueError("Pages per sheet must be a number, for example 4, 8 or 12")
         if n < 1 or n > 100:
             raise ValueError("Pages per sheet must be between 1 and 100")
         return n
@@ -1631,9 +1983,26 @@ class App(tk.Tk):
             "border": self.v["border"].get() == "1", "border_w": self.mm("border_w"),
             "arrange": ARRANGE_MODES.get(self.v["arrange"].get(), "best"),
             "limit": max(int(float(self.v["limit"].get() or 0)), 0),
-            "nup": self._nup(),
             "invert_dpi": self._invert_dpi(), "image_dpi": self.image_dpi(),
+            "nup": 0, "grid": None, "grid_fit": self.v["grid_fit"].get() == "1",
+            "min_sheets": self.min_sheets, "sheet_rot": dict(self.sheet_rot),
         }
+        if self.mode.get() == "mix":
+            layout = self.v["layout"].get()
+            if layout == LAYOUTS[1]:
+                s["nup"] = self._nup()
+            elif layout == LAYOUTS[2]:
+                try:
+                    rows = max(int(float(self.v["grid_rows"].get() or 1)), 1)
+                    cols = max(int(float(self.v["grid_cols"].get() or 1)), 1)
+                    n = int(float(self.v["grid_n"].get() or 0))
+                except ValueError:
+                    raise ValueError("Rows, columns and designs per sheet must be numbers")
+                n = rows * cols if n <= 0 else min(n, rows * cols)
+                s["grid"] = (cols, rows, n)
+        else:
+            s["arrange"] = "best"
+            s["limit"] = 0
         if s["paper_w"] <= 0 or s["paper_h"] <= 0:
             raise ValueError("Paper size must be above zero")
         if min(s["margin"], s["gap_x"], s["gap_y"]) < 0:
@@ -1647,6 +2016,9 @@ class App(tk.Tk):
         if self._after:
             self.after_cancel(self._after)
         self._after = self.after(300, self.rebuild)
+
+    def active_items(self):
+        return self.items[:1] if self.mode.get() == "repeat" else self.items
 
     def rebuild(self):
         if self._after:
@@ -1662,34 +2034,39 @@ class App(tk.Tk):
             return
         s["manual"] = dict(self.manual)
         self.last_paper = (s["paper_w"], s["paper_h"])
-        if not self.items:
+        self.last_margin = s["margin"]
+        items = [dict(it) for it in self.active_items()]
+        if not items:
             self.out = None
             self.preview_pil = None
             self.last_placements = []
             self.status.config(text="Click '+ Add designs' to start", foreground="#555")
             self.draw_preview()
             return
-        items = [dict(it) for it in self.items]
         self.busy = True
         self.status.config(text="Working...", foreground="#555")
-        threading.Thread(target=self._job, args=(s, items, self.image_dpi(), self.preview_index),
+        side = int(min(1600 * max(self.zoom, 1.0), 4800))
+        threading.Thread(target=self._job, args=(s, items, self.image_dpi(), self.preview_index, side),
                          daemon=True).start()
 
-    def _job(self, s, items, dpi, idx):
+    def _job(self, s, items, dpi, idx, side):
         try:
             with FITZ_LOCK:
                 for it in items:
                     it["doc"] = get_doc(it["path"], dpi)
                     it["w"], it["h"] = design_size_mm(it["doc"], it["page"])
+                for it in items:
+                    if it.get("fill"):
+                        it["copies"] = fill_count(it, s)
                 out, info = compose_mix(items, s)
                 idx = max(0, min(idx, len(out) - 1))
-                img = render_preview(out, idx)
-            self.q.put(lambda: self._done(out, info, idx, img, items, None))
+                img = render_preview(out, idx, side)
+            self.q.put(lambda: self._done(out, info, idx, img, items, side, None))
         except Exception as e:
             err = str(e)
-            self.q.put(lambda: self._done(None, None, idx, None, None, err))
+            self.q.put(lambda: self._done(None, None, idx, None, None, side, err))
 
-    def _done(self, out, info, idx, img, items, err):
+    def _done(self, out, info, idx, img, items, side, err):
         self.busy = False
         if err:
             self.out = None
@@ -1697,21 +2074,23 @@ class App(tk.Tk):
             self.last_placements = []
             self.status.config(text="Problem: %s" % err, foreground="#b00020")
         else:
-            self.out, self.preview_index, self.preview_pil = out, idx, img
+            self.out, self.preview_index, self.preview_pil, self.preview_side = out, idx, img, side
             self.last_placements = info.get("placements", [])
             by_id = {it["id"]: it for it in items}
             for it in self.items:
                 got = by_id.get(it["id"])
                 if got:
                     it["doc"], it["w"], it["h"] = got["doc"], got["w"], got["h"]
+                    if it.get("fill"):
+                        it["copies"] = got["copies"]
+            self.refresh_rows()
             txt = "%d sheet(s)  |  %d designs placed" % (info["sheets"], info["placed"])
             if info["shrunk"]:
                 txt += "  |  some designs were too big and were shrunk to fit"
             self.status.config(text=txt, foreground="#555")
             cur = self.cur()
             if cur:
-                self._update_size_lbl(cur)
-                self._update_copy_label()
+                self.load_props(cur)
                 pl = self._pl_for(self.sel_key) if self.sel_key else None
                 if pl:
                     self.status.config(text=txt + "  |  selected design is on sheet %d" % (self._eff(pl)[0] + 1))
@@ -1731,23 +2110,34 @@ class App(tk.Tk):
         idx = max(0, min(idx, len(self.out) - 1))
         self.preview_index = idx
         out = self.out
+        side = int(min(1600 * max(self.zoom, 1.0), 4800))
 
         def work():
             with FITZ_LOCK:
-                img = render_preview(out, idx)
-            self.q.put(lambda: self._preview_done(out, idx, img))
+                img = render_preview(out, idx, side)
+            self.q.put(lambda: self._preview_done(out, idx, img, side))
         threading.Thread(target=work, daemon=True).start()
         self.draw_selection()
 
-    def _preview_done(self, out, idx, img):
+    def _preview_done(self, out, idx, img, side):
         if out is self.out and idx == self.preview_index:
-            self.preview_pil = img
+            self.preview_pil, self.preview_side = img, side
             self.draw_preview()
+
+    def zoom_to(self, z):
+        self.zoom = min(max(z, 1.0), 4.0)
+        want = int(min(1600 * max(self.zoom, 1.0), 4800))
+        if self.out is not None and want > self.preview_side * 1.2:
+            self.show_sheet(self.preview_index)  # sharper picture for the new zoom
+        self.draw_preview()
 
     def draw_soon(self):
         if self._draw_after:
             self.after_cancel(self._draw_after)
         self._draw_after = self.after(80, self.draw_preview)
+
+    def _sheet_turned(self):
+        return bool(self.sheet_rot.get(self.preview_index, 0) % 360)
 
     def draw_preview(self):
         self._draw_after = None
@@ -1757,23 +2147,51 @@ class App(tk.Tk):
         cw, ch = max(c.winfo_width(), 60), max(c.winfo_height(), 60)
         if self.out is None or self.preview_pil is None:
             self.page_lbl.config(text="Sheet - / -")
+            c.configure(scrollregion=(0, 0, cw, ch))
             c.create_text(cw // 2, ch // 2, text="Add designs to see the sheet here",
                           fill="#666", font=("Segoe UI", 14))
             return
         from PIL import ImageTk
         img = self.preview_pil
-        scale = min((cw - 30) / img.width, (ch - 30) / img.height)
+        scale = min((cw - 30) / img.width, (ch - 30) / img.height) * self.zoom
         nw, nh = max(int(img.width * scale), 10), max(int(img.height * scale), 10)
         if self._photo_src is not img or self._photo_size != (nw, nh):
             self._photo = ImageTk.PhotoImage(img.resize((nw, nh), Image.LANCZOS))
             self._photo_src, self._photo_size = img, (nw, nh)
-        x, y = (cw - nw) // 2, (ch - nh) // 2
+        x, y = max((cw - nw) // 2, 15), max((ch - nh) // 2, 15)
+        c.configure(scrollregion=(0, 0, max(cw, nw + 30), max(ch, nh + 30)))
         c.create_rectangle(x + 4, y + 4, x + nw + 4, y + nh + 4, fill="#b5b5b5", outline="")
         c.create_image(x, y, anchor="nw", image=self._photo)
         c.create_rectangle(x, y, x + nw, y + nh, outline="#888")
         self._view = (x, y, nw, nh)
-        self.page_lbl.config(text="Sheet %d of %d" % (self.preview_index + 1, len(self.out)))
-        self.draw_selection()
+        turned = self._sheet_turned()
+        self.page_lbl.config(text="Sheet %d of %d%s" % (self.preview_index + 1, len(self.out),
+                                                       "  (turned)" if turned else ""))
+        if not turned:
+            self.draw_overlay()
+            self.draw_selection()
+
+    def draw_overlay(self):
+        """Margin guide and the size of every design."""
+        c = self.canvas
+        c.delete("ov")
+        if not self._view:
+            return
+        vx, vy, vw, vh = self._view
+        sx, sy = vw / self.last_paper[0], vh / self.last_paper[1]
+        m = self.last_margin
+        if m > 0:
+            c.create_rectangle(vx + m * sx, vy + m * sy, vx + vw - m * sx, vy + vh - m * sy,
+                               outline="#9aa0a6", dash=(3, 4), tags="ov")
+        if not self.show_sizes.get():
+            return
+        for pl in self.last_placements:
+            sheet, x, y = self._eff(pl)
+            if sheet != self.preview_index or pl["w"] * sx < 70:
+                continue
+            c.create_text(vx + (x + pl["w"] / 2.0) * sx, vy + (y + pl["h"]) * sy - 8,
+                          text="%s x %s %s" % (self.fmt(pl["w"]), self.fmt(pl["h"]), self.unit),
+                          fill="#0b57d0", font=("Segoe UI", 8), tags="ov")
 
     def _eff(self, pl):
         m = self.manual.get(pl["key"])
@@ -1788,12 +2206,12 @@ class App(tk.Tk):
     def draw_selection(self):
         c = self.canvas
         c.delete("sel")
-        if not self._view or self.sel_id is None:
+        if not self._view or not self.sel_keys or self._sheet_turned():
             return
         vx, vy, vw, vh = self._view
         sx, sy = vw / self.last_paper[0], vh / self.last_paper[1]
         for pl in self.last_placements:
-            if pl["key"][0] != self.sel_id:
+            if pl["key"] not in self.sel_keys:
                 continue
             sheet, x, y = self._eff(pl)
             if sheet != self.preview_index:
@@ -1813,6 +2231,9 @@ class App(tk.Tk):
     def cur(self):
         return self.item_by_id(self.sel_id) if self.sel_id is not None else None
 
+    def sel_items(self):
+        return [it for it in self.items if it["id"] in self.sel_ids]
+
     def place_text(self, it):
         parts = []
         if it.get("sheet"):
@@ -1827,8 +2248,9 @@ class App(tk.Tk):
             kw = {"image": it["photo"]} if it.get("photo") is not None else {}
             self.tree.insert("", "end", iid=str(it["id"]), text="  " + it["name"],
                              values=(it["copies"], self.place_text(it)), **kw)
-        if self.sel_id is not None and self.tree.exists(str(self.sel_id)):
-            self.tree.selection_set(str(self.sel_id))
+        keep = [str(i) for i in self.sel_ids if self.tree.exists(str(i))]
+        if keep:
+            self.tree.selection_set(keep)
 
     def _make_photo(self, pil):
         from PIL import ImageTk
@@ -1836,30 +2258,49 @@ class App(tk.Tk):
         t.thumbnail((52, 52))
         return ImageTk.PhotoImage(t)
 
+    def _keys_of(self, ids):
+        return {p["key"] for p in self.last_placements if p["key"][0] in ids}
+
     def select_item(self, item_id, key=None):
+        """Select one design (or just one copy of it when key is given)."""
+        self.sel_ids = {item_id} if item_id is not None else set()
         self.sel_id = item_id
         self.sel_key = key or ((item_id, 0) if item_id is not None else None)
+        self.sel_keys = {key} if key else (self._keys_of(self.sel_ids) or ({self.sel_key} if self.sel_key else set()))
         if item_id is not None and self.tree.exists(str(item_id)):
             self.tree.selection_set(str(item_id))
             self.tree.see(str(item_id))
-        elif item_id is None:
-            self.tree.selection_remove(*self.tree.selection())
         self.load_props(self.cur())
         if item_id is not None:
             self.nb.select(self.sf_design)
         self.draw_selection()
 
     def on_select(self, _e=None):
-        sel = self.tree.selection()
-        sid = int(sel[0]) if sel else None
-        if sid == self.sel_id:
+        ids = {int(i) for i in self.tree.selection()}
+        if ids == self.sel_ids:
             return
-        self.select_item(sid)
+        self.sel_ids = ids
+        focus = self.tree.focus()
+        if focus and int(focus) in ids:
+            self.sel_id = int(focus)
+        else:
+            self.sel_id = next((it["id"] for it in self.items if it["id"] in ids), None)
+        self.sel_key = (self.sel_id, 0) if self.sel_id is not None else None
+        self.sel_keys = self._keys_of(ids)
+        self.load_props(self.cur())
+        if self.sel_id is not None:
+            self.nb.select(self.sf_design)
         pl = self._pl_for(self.sel_key) if self.sel_key else None
         if pl is not None:
             sheet = self._eff(pl)[0]
             if sheet != self.preview_index:
                 self.show_sheet(sheet)
+        self.draw_selection()
+
+    def select_all(self):
+        ids = [str(it["id"]) for it in self.items]
+        if ids:
+            self.tree.selection_set(ids)
 
     def load_props(self, it):
         self._loading = True
@@ -1868,49 +2309,70 @@ class App(tk.Tk):
                 self.d_title.config(text="Select a design (tap it on the sheet or in the list)")
                 self.d_size_lbl.config(text="")
                 self.d_areas.config(text="")
-                self.d_copy_lbl.config(text="Move on the sheet")
+                self.d_copy_lbl.config(text="Position on the sheet")
                 self.bar_lbl.config(text="Tap a design on the sheet first", foreground="#555")
                 return
-            self.d_title.config(text=it["name"])
+            many = len(self.sel_ids) > 1
+            self.d_title.config(text=("%d designs selected (changes apply to all)" % len(self.sel_ids)) if many else it["name"])
             self.v["d_copies"].set(str(it["copies"]))
+            self.v["d_fill"].set("1" if it.get("fill") else "0")
             self.v["d_scale"].set("%g" % round(it["scale"] * 100, 3))
             self.v["d_angle"].set("%g" % round(float(it.get("angle", 0) or 0), 2))
             self.v["d_inv"].set("1" if it.get("inv_full") else "0")
             self.v["d_sheet"].set(str(it["sheet"]) if it.get("sheet") else "Auto")
             self.v["d_group"].set(it.get("group", "") or "")
+            self.v["d_fit"].set(FIT_NAMES.get(it.get("fit") or "original", FIT_NAMES["original"]))
+            self.v["d_lock"].set("1" if it.get("lock", True) else "0")
+            bw, bh = _dims(it["w"], it["h"], it.get("crop"), it.get("angle", 0))
+            cw = it.get("cw") or bw * it["scale"]
+            ch = it.get("ch") or bh * it["scale"]
+            self.v["d_cw"].set(self.fmt(cw))
+            self.v["d_ch"].set(self.fmt(ch))
             n = len(it.get("regions") or [])
             self.d_areas.config(text="Inverted areas: %d" % n if n else "")
             self._update_size_lbl(it)
             self._update_copy_label()
         finally:
             self._loading = False
+        self.update_visibility()
 
     def _update_size_lbl(self, it):
         try:
+            s = self.settings()
+            uw, uh = s["paper_w"] - 2 * s["margin"], s["paper_h"] - 2 * s["margin"]
             w, h = _dims(it["w"], it["h"], it.get("crop"), it.get("angle", 0))
-            self.d_size_lbl.config(text="Size on sheet: %s x %s %s" % (
-                self.fmt(w * it["scale"]), self.fmt(h * it["scale"]), self.unit))
+            w, h, _ = fit_dims(it, w, h, uw, uh, s["rotation"])
+            self.d_size_lbl.config(text="Size on sheet: %s x %s %s" % (self.fmt(w), self.fmt(h), self.unit))
         except Exception:
             pass
 
     def _update_copy_label(self):
         it = self.cur()
         if it and self.sel_key:
-            self.d_copy_lbl.config(text="Move copy %d of %d" % (self.sel_key[1] + 1, it["copies"]))
+            self.d_copy_lbl.config(text="Position of copy %d of %d" % (self.sel_key[1] + 1, it["copies"]))
             pl = self._pl_for(self.sel_key)
             where = "  |  sheet %d" % (self._eff(pl)[0] + 1) if pl else ""
-            self.bar_lbl.config(text="Copy %d of %d%s" % (self.sel_key[1] + 1, it["copies"], where),
+            more = "  (+%d more)" % (len(self.sel_keys) - 1) if len(self.sel_keys) > 1 else ""
+            self.bar_lbl.config(text="Copy %d of %d%s%s" % (self.sel_key[1] + 1, it["copies"], where, more),
                                 foreground="#1a73e8")
+            if pl:
+                _, x, y = self._eff(pl)
+                was = self._loading
+                self._loading = True
+                self.v["d_x"].set("%.1f" % x)
+                self.v["d_y"].set("%.1f" % y)
+                self._loading = was
         else:
             self.bar_lbl.config(text="Tap a design on the sheet first", foreground="#555")
 
-    # ---------- changing the selected design ----------
+    # ---------- changing the selected design(s) ----------
     def bump(self, key, delta):
         try:
             v = int(float(self.v[key].get() or 0))
         except ValueError:
             v = 0
         self.v[key].set(str(max(v + delta, 0)))
+        self.v["d_fill"].set("0")
         self.apply_design()
 
     def apply_design(self, *_):
@@ -1925,8 +2387,10 @@ class App(tk.Tk):
             angle = float(self.v["d_angle"].get().replace(",", ".") or 0) % 360
             if scale <= 0:
                 raise ValueError
+            cw = float(self.v["d_cw"].get().replace(",", ".") or 0) * UNITS[self.unit]
+            ch = float(self.v["d_ch"].get().replace(",", ".") or 0) * UNITS[self.unit]
         except ValueError:
-            self.status.config(text="Problem: Copies, Size % and Angle must be numbers (Size % above 0).",
+            self.status.config(text="Problem: Copies, Size, Angle, Width and Height must be numbers.",
                                foreground="#b00020")
             return
         sh = self.v["d_sheet"].get().strip()
@@ -1934,53 +2398,63 @@ class App(tk.Tk):
             sheet = None if sh.lower() in ("", "auto") else max(int(float(sh)), 1)
         except ValueError:
             sheet = None
-        group = self.v["d_group"].get().strip()
-        inv = self.v["d_inv"].get() == "1"
-        new = (copies, round(scale, 6), round(angle, 4), sheet, group, inv)
-        old = (it["copies"], round(it["scale"], 6), round(float(it.get("angle", 0) or 0) % 360, 4),
-               it.get("sheet"), (it.get("group") or "").strip(), bool(it.get("inv_full")))
-        if new == old:
+        lock = self.v["d_lock"].get() == "1"
+        fit = FIT_MODES.get(self.v["d_fit"].get(), "original")
+        if fit == "custom":
+            bw, bh = _dims(it["w"], it["h"], it.get("crop"), it.get("angle", 0))
+            old_cw, old_ch = it.get("cw") or bw * it["scale"], it.get("ch") or bh * it["scale"]
+            if lock and bw > 0 and bh > 0:
+                if abs(cw - old_cw) > 1e-6:
+                    ch = cw * bh / bw
+                elif abs(ch - old_ch) > 1e-6:
+                    cw = ch * bw / bh
+            if cw <= 0 or ch <= 0:
+                cw, ch = old_cw, old_ch
+        new = {"copies": copies, "scale": round(scale, 6), "angle": round(angle, 4), "sheet": sheet,
+               "group": self.v["d_group"].get().strip(), "inv_full": self.v["d_inv"].get() == "1",
+               "fit": fit, "cw": round(cw, 4) if fit == "custom" else it.get("cw"),
+               "ch": round(ch, 4) if fit == "custom" else it.get("ch"),
+               "lock": lock, "fill": self.v["d_fill"].get() == "1"}
+        old = {"copies": it["copies"], "scale": round(it["scale"], 6),
+               "angle": round(float(it.get("angle", 0) or 0) % 360, 4), "sheet": it.get("sheet"),
+               "group": (it.get("group") or "").strip(), "inv_full": bool(it.get("inv_full")),
+               "fit": it.get("fit") or "original", "cw": it.get("cw"), "ch": it.get("ch"),
+               "lock": it.get("lock", True), "fill": bool(it.get("fill"))}
+        changed = {k for k in new if new[k] != old[k]}
+        if not changed:
             return
-        if sheet != it.get("sheet") or group != (it.get("group") or "").strip():
-            for k in [k for k in self.manual if k[0] == it["id"]]:
-                del self.manual[k]
-        it.update(copies=copies, scale=scale, angle=angle, sheet=sheet, group=group, inv_full=inv)
+        targets = self.sel_items() or [it]
+        for t in targets:
+            for k in changed:
+                t[k] = new[k]
+            if {"sheet", "group"} & changed:
+                for key in [k for k in self.manual if k[0] == t["id"]]:
+                    del self.manual[key]
+            if "copies" in changed and "fill" not in changed:
+                t["fill"] = False
         self.refresh_rows()
-        self._update_size_lbl(it)
-        self._update_copy_label()
+        self.load_props(self.cur())
         self.schedule()
 
     def turn(self, delta):
-        it = self.cur()
-        if it is None:
+        targets = self.sel_items()
+        if not targets:
             messagebox.showinfo("Turn", "Select a design first.")
             return
-        it["angle"] = (float(it.get("angle", 0) or 0) + delta) % 360
-        self.load_props(it)
+        for it in targets:
+            it["angle"] = (float(it.get("angle", 0) or 0) + delta) % 360
+        self.load_props(self.cur())
         self.schedule()
 
-    def _fill_count(self, it):
-        try:
-            s = self.settings()
-            if s["nup"]:
-                return s["nup"]
-            w, h = _dims(it["w"], it["h"], it.get("crop"), it.get("angle", 0))
-            w, h = w * it["scale"], h * it["scale"]
-            rot = s["rotation"]
-            if rot == "auto":
-                rot = best_rotation(s["paper_w"], s["paper_h"], s["margin"], w, h, s["gap_x"], s["gap_y"])
-            plan = plan_sheet(s["paper_w"], s["paper_h"], s["margin"], w, h, rot, s["gap_x"], s["gap_y"])
-            return max(plan["per_sheet"], 1)
-        except Exception:
-            return 1
-
-    def fill_sheet(self):
-        it = self.cur()
-        if it is None:
-            messagebox.showinfo("Fill the sheet", "Select a design first.")
+    def layer(self, d):
+        targets = self.sel_items()
+        if not targets:
             return
-        self.v["d_copies"].set(str(self._fill_count(it)))
-        self.apply_design()
+        layers = [it.get("layer", 0) for it in self.items]
+        for it in targets:
+            it["layer"] = (max(layers) + 1) if d > 0 else (min(layers) - 1)
+        self.status.config(text="Moved to the front" if d > 0 else "Moved to the back", foreground="#555")
+        self.schedule()
 
     def all_invert(self, on):
         for it in self.items:
@@ -1998,6 +2472,7 @@ class App(tk.Tk):
             return
         for it in self.items:
             it["scale"] = scale
+            it["fit"] = "original"
         self.manual = {}
         self.load_props(self.cur())
         self.schedule()
@@ -2019,31 +2494,61 @@ class App(tk.Tk):
             self.refresh_rows()
             self.schedule()
 
-    def duplicate_item(self):
-        it = self.cur()
-        if it is None:
+    def _tree_press(self, e):
+        self._tpress = (e.y, self.tree.identify_row(e.y))
+
+    def _tree_release(self, e):
+        press, self._tpress = self._tpress, None
+        if not press or not press[1] or abs(e.y - press[0]) < 8:
             return
-        new = dict(it)
-        new.update(id=self._next_id, name=it["name"] + " (copy)", regions=list(it.get("regions") or []))
-        self._next_id += 1
-        self.items.insert(self.items.index(it) + 1, new)
-        self.sel_id = None
+        target = self.tree.identify_row(e.y)
+        if not target or target == press[1]:
+            return
+        src, dst = self.item_by_id(int(press[1])), self.item_by_id(int(target))
+        if src is None or dst is None:
+            return
+        self.items.remove(src)
+        self.items.insert(self.items.index(dst) + (1 if e.y > press[0] else 0), src)
         self.refresh_rows()
-        self.select_item(new["id"])
         self.schedule()
 
-    def remove_item(self):
-        it = self.cur()
-        if it is None:
+    def duplicate_item(self):
+        targets = self.sel_items()
+        if not targets:
             return
-        i = self.items.index(it)
-        self.items.remove(it)
-        for k in [k for k in self.manual if k[0] == it["id"]]:
+        layers = [it.get("layer", 0) for it in self.items]
+        new_ids = []
+        for it in targets:
+            new = dict(it)
+            new.update(id=self._next_id, name=it["name"] + " (copy)", regions=list(it.get("regions") or []),
+                       layer=max(layers) + 1)
+            new_ids.append(new["id"])
+            self._next_id += 1
+            self.items.insert(self.items.index(it) + 1, new)
+        self.sel_ids = set()
+        self.refresh_rows()
+        self.tree.selection_set([str(i) for i in new_ids])
+        self.schedule()
+
+    def _drop_caches(self):
+        _DOC_CACHE.clear()
+        _INV_CACHE.clear()
+        _CROP_CACHE.clear()
+
+    def remove_item(self):
+        targets = self.sel_items()
+        if not targets:
+            return
+        first = self.items.index(targets[0])
+        ids = {t["id"] for t in targets}
+        self.items = [it for it in self.items if it["id"] not in ids]
+        for k in [k for k in self.manual if k[0] in ids]:
             del self.manual[k]
-        self.sel_id = self.sel_key = None
+        self.sel_ids, self.sel_id, self.sel_key, self.sel_keys = set(), None, None, set()
+        self._drop_caches()
         self.refresh_rows()
         if self.items:
-            self.select_item(self.items[min(i, len(self.items) - 1)]["id"])
+            self.select_item(self.items[min(first, len(self.items) - 1)]["id"])
         else:
             self.load_props(None)
         self.schedule()
@@ -2053,7 +2558,10 @@ class App(tk.Tk):
             return
         self.items = []
         self.manual = {}
-        self.sel_id = self.sel_key = None
+        self.min_sheets = 0
+        self.sheet_rot = {}
+        self.sel_ids, self.sel_id, self.sel_key, self.sel_keys = set(), None, None, set()
+        self._drop_caches()
         self.refresh_rows()
         self.load_props(None)
         self.schedule()
@@ -2068,15 +2576,20 @@ class App(tk.Tk):
             return
         self.status.config(text="Loading files...", foreground="#555")
         pages_text, dpi = self.v["pages"].get(), self.image_dpi()
+        repeat = self.mode.get() == "repeat"
 
         def work():
             new, errors = [], []
             with FITZ_LOCK:
                 for path in paths:
+                    if repeat and new:
+                        break
                     try:
                         doc = get_doc(path, dpi)
                         base = os.path.basename(path)
                         pages = [0] if is_image(path) else parse_pages(pages_text, len(doc))
+                        if repeat:
+                            pages = pages[:1]
                         for pi in pages:
                             name = base if len(doc) == 1 else "%s  (page %d)" % (base, pi + 1)
                             w, h = design_size_mm(doc, pi)
@@ -2084,21 +2597,30 @@ class App(tk.Tk):
                             new.append({"name": name, "path": path, "page": pi, "doc": doc,
                                         "copies": 1, "scale": 1.0, "w": w, "h": h,
                                         "inv_full": False, "regions": [], "angle": 0.0, "crop": None,
-                                        "sheet": None, "group": "", "thumb": thumb})
+                                        "sheet": None, "group": "", "fit": "original", "cw": None,
+                                        "ch": None, "lock": True, "fill": False, "layer": 0,
+                                        "thumb": thumb})
                     except Exception as e:
                         errors.append("%s\n%s" % (path, e))
-            self.q.put(lambda: self._added(new, errors))
+            self.q.put(lambda: self._added(new, errors, repeat))
         threading.Thread(target=work, daemon=True).start()
 
-    def _added(self, new, errors):
+    def _added(self, new, errors, repeat):
+        if repeat and new:  # one design repeated: the new file replaces the old one
+            self.items = []
+            self.manual = {}
+            self.sel_ids, self.sel_id, self.sel_key, self.sel_keys = set(), None, None, set()
+            self._drop_caches()
         was_empty = not self.items
+        top = max([it.get("layer", 0) for it in self.items] + [0])
         for it in new:
             it["id"] = self._next_id
             self._next_id += 1
+            it["layer"] = top
             it["photo"] = self._make_photo(it.pop("thumb"))
             self.items.append(it)
-        if was_empty and len(new) == 1:
-            new[0]["copies"] = self._fill_count(new[0])  # one design: fill the page, like before
+        if new and (repeat or (was_empty and len(new) == 1)):
+            new[0]["fill"] = True  # one design: fill the sheet, like before
         if errors:
             messagebox.showerror("Cannot open file", "\n\n".join(errors))
         self.refresh_rows()
@@ -2166,12 +2688,13 @@ class App(tk.Tk):
                max(int(r[2] * img.width), int(r[0] * img.width) + 1),
                max(int(r[3] * img.height), int(r[1] * img.height) + 1))
         new.update(id=self._next_id, name=it["name"] + "  [crop]", copies=1, inv_full=False,
-                   regions=[], angle=0.0, sheet=None, group="",
+                   regions=[], angle=0.0, sheet=None, group="", fit="original", cw=None, ch=None,
+                   fill=False, scale=1.0,
                    crop=(c[0] + r[0] * cw, c[1] + r[1] * ch, c[0] + r[2] * cw, c[1] + r[3] * ch),
                    photo=self._make_photo(img.crop(box)))
         self._next_id += 1
         self.items.insert(self.items.index(it) + 1, new)
-        self.sel_id = None
+        self.sel_ids = set()
         self.refresh_rows()
         self.select_item(new["id"])
         self.status.config(text="Crop added to the list as a new design", foreground="#2e7d32")
@@ -2180,11 +2703,12 @@ class App(tk.Tk):
     # ---------- moving designs on the sheet ----------
     def _to_mm(self, ex, ey):
         vx, vy, vw, vh = self._view
-        return ((ex - vx) / float(vw) * self.last_paper[0],
-                (ey - vy) / float(vh) * self.last_paper[1])
+        cx, cy = self.canvas.canvasx(ex), self.canvas.canvasy(ey)
+        return ((cx - vx) / float(vw) * self.last_paper[0],
+                (cy - vy) / float(vh) * self.last_paper[1])
 
     def _hit(self, ex, ey):
-        if self.busy or self.out is None or not self._view:
+        if self.busy or self.out is None or not self._view or self._sheet_turned():
             return None
         mx, my = self._to_mm(ex, ey)
         for pl in reversed(self.last_placements):
@@ -2195,18 +2719,35 @@ class App(tk.Tk):
 
     def drag_press(self, e):
         self.canvas.focus_set()
+        if self._sheet_turned():
+            self.status.config(text="This sheet is turned. Press 'Rotate sheet' until it is upright to move designs.",
+                               foreground="#555")
         hit = self._hit(e.x, e.y)
         if not hit:
             self._drag = None
             return
         pl, dx, dy = hit
         key = pl["key"]
-        if key[0] != self.sel_id:
-            self.select_item(key[0], key)
-        else:
-            self.sel_key = key
+        extend = bool(e.state & 0x0005)  # Shift or Ctrl held
+        if extend:
+            if key in self.sel_keys and len(self.sel_keys) > 1:
+                self.sel_keys.discard(key)
+            else:
+                self.sel_keys.add(key)
+            self.sel_key = key if key in self.sel_keys else next(iter(self.sel_keys), None)
+            self.sel_ids = {k[0] for k in self.sel_keys}
+            self.sel_id = self.sel_key[0] if self.sel_key else None
+            self.tree.selection_set([str(i) for i in self.sel_ids if self.tree.exists(str(i))])
+            self.load_props(self.cur())
+            self.draw_selection()
+            self._drag = None
+            return
+        if key in self.sel_keys and len(self.sel_keys) > 1:
+            self.sel_key = key  # keep the group selected so it can be dragged together
             self._update_copy_label()
             self.draw_selection()
+        else:
+            self.select_item(key[0], key)
         self._drag = {"pl": pl, "dx": dx, "dy": dy}
 
     def drag_move(self, e):
@@ -2216,10 +2757,16 @@ class App(tk.Tk):
         mx, my = self._to_mm(e.x, e.y)
         vx, vy, vw, vh = self._view
         sx, sy = vw / self.last_paper[0], vh / self.last_paper[1]
-        x0, y0 = vx + (mx - self._drag["dx"]) * sx, vy + (my - self._drag["dy"]) * sy
+        _, px, py = self._eff(pl)
+        ddx, ddy = (mx - self._drag["dx"]) - px, (my - self._drag["dy"]) - py
         self.canvas.delete("drag")
-        self.canvas.create_rectangle(x0, y0, x0 + pl["w"] * sx, y0 + pl["h"] * sy,
-                                     outline="#e00000", width=2, dash=(4, 3), tags="drag")
+        for p in self.last_placements:
+            if p["key"] in self.sel_keys:
+                sheet, x, y = self._eff(p)
+                if sheet == self.preview_index:
+                    self.canvas.create_rectangle(vx + (x + ddx) * sx, vy + (y + ddy) * sy,
+                                                 vx + (x + ddx + p["w"]) * sx, vy + (y + ddy + p["h"]) * sy,
+                                                 outline="#e00000", width=2, dash=(4, 3), tags="drag")
 
     def drag_release(self, e):
         d, self._drag = self._drag, None
@@ -2228,69 +2775,198 @@ class App(tk.Tk):
             return
         pl = d["pl"]
         mx, my = self._to_mm(e.x, e.y)
-        sheet, x, y = self._eff(pl)
-        nx, ny = mx - d["dx"], my - d["dy"]
-        if abs(nx - x) < 0.05 and abs(ny - y) < 0.05:
+        _, px, py = self._eff(pl)
+        ddx, ddy = (mx - d["dx"]) - px, (my - d["dy"]) - py
+        if abs(ddx) < 0.05 and abs(ddy) < 0.05:
             return
-        self._set_manual(pl, nx, ny)
+        self._move_keys(self.sel_keys, ddx, ddy)
 
-    def _set_manual(self, pl, nx, ny):
-        nx = min(max(nx, 0.0), max(self.last_paper[0] - pl["w"], 0.0))
-        ny = min(max(ny, 0.0), max(self.last_paper[1] - pl["h"], 0.0))
+    def _freeze(self):
         if not self.manual:  # first move: keep every other design exactly where it is
             for p in self.last_placements:
                 self.manual[p["key"]] = (p["sheet"], p["x"], p["y"])
-        self.manual[pl["key"]] = (self._eff(pl)[0], nx, ny)
+
+    def _move_keys(self, keys, ddx, ddy):
+        self._freeze()
+        for k in keys:
+            pl = self._pl_for(k)
+            if pl is None:
+                continue
+            sheet, x, y = self._eff(pl)
+            nx = min(max(x + ddx, 0.0), max(self.last_paper[0] - pl["w"], 0.0))
+            ny = min(max(y + ddy, 0.0), max(self.last_paper[1] - pl["h"], 0.0))
+            self.manual[k] = (sheet, nx, ny)
+        self._update_copy_label()
+        self.draw_overlay()
         self.draw_selection()
         self.schedule()
 
     def nudge(self, dx, dy):
-        pl = self._pl_for(self.sel_key) if self.sel_key else None
-        if pl is None:
+        if not self.sel_keys:
             self.status.config(text="Select a design on the sheet first", foreground="#555")
             return "break"
         try:
             step = float(self.v["d_step"].get().replace(",", "."))
         except ValueError:
             step = 1.0
-        sheet, x, y = self._eff(pl)
-        self._set_manual(pl, x + dx * step, y + dy * step)
+        self._move_keys(self.sel_keys, dx * step, dy * step)
         return "break"
 
+    def apply_position(self):
+        if self._loading or not self.sel_key:
+            return
+        pl = self._pl_for(self.sel_key)
+        if pl is None:
+            return
+        try:
+            nx, ny = float(self.v["d_x"].get().replace(",", ".")), float(self.v["d_y"].get().replace(",", "."))
+        except ValueError:
+            return
+        _, x, y = self._eff(pl)
+        if abs(nx - x) > 0.05 or abs(ny - y) > 0.05:
+            self._move_keys({self.sel_key}, nx - x, ny - y)
+
     def send_sheet(self, d):
-        pl = self._pl_for(self.sel_key) if self.sel_key else None
-        if pl is None or self.out is None:
+        keys = set(self.sel_keys)
+        if not keys or self.out is None:
             self.status.config(text="Select a design on the sheet first", foreground="#555")
             return
-        cur_sheet = self._eff(pl)[0]
         count = len(self.out)
-        new = count if d == "new" else cur_sheet + d
-        if new < 0:
+        self._freeze()
+        newsheet = None
+        for k in keys:
+            pl = self._pl_for(k)
+            if pl is None:
+                continue
+            cur_sheet, x, y = self._eff(pl)
+            new = count if d == "new" else cur_sheet + d
+            if new < 0:
+                continue
+            new = min(new, count)
+            x = min(max(x, 0.0), max(self.last_paper[0] - pl["w"], 0.0))
+            y = min(max(y, 0.0), max(self.last_paper[1] - pl["h"], 0.0))
+            self.manual[k] = (new, x, y)
+            newsheet = new
+        if newsheet is None:
             self.status.config(text="This is already the first sheet", foreground="#555")
             return
-        if new > count:
-            new = count
-        if new == cur_sheet:
-            return
-        if not self.manual:
-            for p in self.last_placements:
-                self.manual[p["key"]] = (p["sheet"], p["x"], p["y"])
-        _, x, y = self._eff(pl)
-        x = min(max(x, 0.0), max(self.last_paper[0] - pl["w"], 0.0))
-        y = min(max(y, 0.0), max(self.last_paper[1] - pl["h"], 0.0))
-        self.manual[pl["key"]] = (new, x, y)
-        self.preview_index = new
-        self.status.config(text="Moved to sheet %d. If it overlaps another design, move it with the buttons." % (new + 1),
+        self.preview_index = newsheet
+        self.status.config(text="Moved to sheet %d. If it overlaps another design, move it with the buttons." % (newsheet + 1),
                            foreground="#555")
         self.schedule()
 
     def reset_position(self):
-        if self.sel_key and self.sel_key in self.manual:
-            del self.manual[self.sel_key]
+        changed = False
+        for k in list(self.sel_keys):
+            if k in self.manual:
+                del self.manual[k]
+                changed = True
+        if changed:
             self.schedule()
 
     def reset_arrangement(self):
         self.manual = {}
+        self.min_sheets = 0
+        self.sheet_rot = {}
+        self.schedule()
+
+    # ---------- sheets (pages) ----------
+    def sheet_add(self):
+        count = len(self.out) if self.out else 0
+        self.min_sheets = max(self.min_sheets, count) + 1
+        self.preview_index = self.min_sheets - 1
+        self.schedule()
+
+    def sheet_duplicate(self):
+        if self.out is None or self.busy:
+            return
+        idx, count = self.preview_index, len(self.out)
+        on = [p for p in self.last_placements if self._eff(p)[0] == idx]
+        if not on:
+            self.status.config(text="This sheet is empty", foreground="#555")
+            return
+        self._freeze()
+        for p in on:
+            it = self.item_by_id(p["key"][0])
+            if it is None:
+                continue
+            it["fill"] = False
+            newkey = (it["id"], it["copies"])
+            it["copies"] += 1
+            _, x, y = self._eff(p)
+            self.manual[newkey] = (count, x, y)
+        if self.sheet_rot.get(idx):
+            self.sheet_rot[count] = self.sheet_rot[idx]
+        self.preview_index = count
+        self.refresh_rows()
+        self.status.config(text="Sheet duplicated at the end", foreground="#555")
+        self.schedule()
+
+    def sheet_delete(self):
+        if self.out is None or self.busy:
+            return
+        idx, count = self.preview_index, len(self.out)
+        on = [p for p in self.last_placements if self._eff(p)[0] == idx]
+        if on and not messagebox.askyesno("Delete sheet", "Delete sheet %d and the %d design(s) on it?" % (idx + 1, len(on))):
+            return
+        self._freeze()
+        gone = {p["key"] for p in on}
+        by_item = {}
+        for p in self.last_placements:
+            by_item.setdefault(p["key"][0], []).append(p["key"][1])
+        remap = {}
+        for iid, copies in by_item.items():
+            keep = sorted(c for c in copies if (iid, c) not in gone)
+            for new_c, old_c in enumerate(keep):
+                remap[(iid, old_c)] = (iid, new_c)
+        newman = {}
+        for k, (sheet, x, y) in self.manual.items():
+            if k in gone or k not in remap:
+                continue
+            newman[remap[k]] = (sheet - 1 if sheet > idx else sheet, x, y)
+        self.manual = newman
+        remove_ids = []
+        for iid, copies in by_item.items():
+            it = self.item_by_id(iid)
+            if it is None:
+                continue
+            left = len([c for c in copies if (iid, c) not in gone])
+            it["fill"] = False
+            it["copies"] = left
+            if left == 0:
+                remove_ids.append(iid)
+        self.items = [it for it in self.items if it["id"] not in remove_ids]
+        self.sheet_rot = {(s - 1 if s > idx else s): r for s, r in self.sheet_rot.items() if s != idx}
+        self.min_sheets = max(min(self.min_sheets, count) - 1, 0)
+        self.preview_index = max(idx - 1, 0)
+        if self.sel_id in remove_ids:
+            self.sel_ids, self.sel_id, self.sel_key, self.sel_keys = set(), None, None, set()
+            self.load_props(None)
+        self.refresh_rows()
+        self.schedule()
+
+    def sheet_move(self, d):
+        if self.out is None or self.busy:
+            return
+        idx, count = self.preview_index, len(self.out)
+        j = idx + d
+        if j < 0 or j >= count:
+            return
+        self._freeze()
+        swap = {idx: j, j: idx}
+        self.manual = {k: (swap.get(v[0], v[0]), v[1], v[2]) for k, v in self.manual.items()}
+        ra, rb = self.sheet_rot.get(idx, 0), self.sheet_rot.get(j, 0)
+        self.sheet_rot[idx], self.sheet_rot[j] = rb, ra
+        self.preview_index = j
+        self.schedule()
+
+    def sheet_rotate(self):
+        if self.out is None:
+            return
+        idx = self.preview_index
+        self.sheet_rot[idx] = (self.sheet_rot.get(idx, 0) + 90) % 360
+        self.status.config(text="Sheet %d turned %d° (this turns the whole page; designs keep their own rotation)" % (
+            idx + 1, self.sheet_rot[idx]), foreground="#555")
         self.schedule()
 
     # ---------- save / print ----------
@@ -2306,14 +2982,14 @@ class App(tk.Tk):
         if path:
             with FITZ_LOCK:
                 self.out.save(path)
-            messagebox.showinfo("Saved", "Saved:\n" + path)
+            self.status.config(text="Saved: " + path, foreground="#2e7d32")
 
     def _load_printers(self):
         try:
             self.printers, self.default_printer = list_printers()
         except Exception:
             self.printers, self.default_printer = [], ""
-        if self.default_printer:
+        if self.default_printer and not self.v["printer"].get():
             self.v["printer"].set(self.default_printer)
 
     def do_print(self):
@@ -2327,50 +3003,77 @@ class App(tk.Tk):
             messagebox.showerror("No printer", "No printer was found on this PC.")
             return
         doc = self.out
+        total = len(doc)
         win = tk.Toplevel(self)
         win.title("Print")
         win.transient(self)
         win.resizable(False, False)
         pad = ttk.Frame(win, padding=16)
         pad.pack()
-        pv = tk.StringVar(value=self.v["printer"].get())
+        pv = tk.StringVar(value=self.v["printer"].get() if self.v["printer"].get() in self.printers else self.printers[0])
+        scope = tk.StringVar(value="all")
+        rng = tk.StringVar(value="1-%d" % total)
         ttk.Label(pad, text="Printer").grid(row=0, column=0, sticky="w", pady=5)
         ttk.Combobox(pad, textvariable=pv, values=self.printers, width=34,
                      state="readonly").grid(row=0, column=1, columnspan=2, sticky="w")
-        ttk.Label(pad, text="Copies of everything").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Label(pad, text="Sheets").grid(row=1, column=0, sticky="nw", pady=5)
+        sf = ttk.Frame(pad)
+        sf.grid(row=1, column=1, columnspan=2, sticky="w")
+        ttk.Radiobutton(sf, text="All %d sheet(s)" % total, variable=scope, value="all").pack(anchor="w")
+        ttk.Radiobutton(sf, text="Only the sheet I am looking at (sheet %d)" % (self.preview_index + 1),
+                        variable=scope, value="current").pack(anchor="w")
+        rf = ttk.Frame(sf)
+        rf.pack(anchor="w")
+        ttk.Radiobutton(rf, text="These sheets:", variable=scope, value="range").pack(side="left")
+        ttk.Entry(rf, textvariable=rng, width=12).pack(side="left", padx=6)
+        ttk.Label(rf, text="e.g. 1,3-4", foreground="#555").pack(side="left")
+        ttk.Label(pad, text="Quality").grid(row=2, column=0, sticky="w", pady=5)
+        ttk.Combobox(pad, textvariable=self.v["quality"], values=list(QUALITY), width=18,
+                     state="readonly").grid(row=2, column=1, sticky="w")
+        ttk.Label(pad, text="Copies of everything").grid(row=3, column=0, sticky="w", pady=5)
         ttk.Spinbox(pad, textvariable=self.v["sheet_copies"], from_=1, to=1000, width=6).grid(
-            row=1, column=1, sticky="w")
+            row=3, column=1, sticky="w")
         ttk.Button(pad, text="Printer settings...",
                    command=lambda: open_printer_preferences(pv.get()) if pv.get() else None).grid(
-            row=1, column=2, sticky="e")
-        ttk.Label(pad, foreground="#555", wraplength=380,
-                  text="In the printer settings choose the same paper size and turn OFF "
-                       "'fit to page' / scaling, so the designs print at real size.").grid(
-            row=2, column=0, columnspan=3, sticky="w", pady=8)
+            row=3, column=2, sticky="e")
+        ttk.Label(pad, foreground="#555", wraplength=400,
+                  text="What you see on the sheet picture is what prints. In the printer settings choose the "
+                       "same paper size and turn OFF 'fit to page' / scaling, so designs print at real size.").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=8)
 
         def go():
             try:
                 n = max(int(float(self.v["sheet_copies"].get() or 1)), 1)
             except ValueError:
                 n = 1
+            if scope.get() == "current":
+                pages = [self.preview_index]
+            elif scope.get() == "range":
+                try:
+                    pages = parse_pages(rng.get(), total)
+                except ValueError as e:
+                    messagebox.showerror("Sheets", str(e), parent=win)
+                    return
+            else:
+                pages = None
             printer = pv.get()
+            dpi = QUALITY.get(self.v["quality"].get(), 300)
             self.v["printer"].set(printer)
             win.destroy()
             self.status.config(text="Printing...", foreground="#555")
 
             def work():
                 try:
-                    print_document(doc, printer, copies=n, title="Sheet Printer")
+                    print_document(doc, printer, copies=n, title="Sheet Printer", max_dpi=dpi, pages=pages)
                     self.q.put(lambda: self.status.config(text="Sent to printer", foreground="#2e7d32"))
                 except Exception as e:
                     err = str(e)
                     self.q.put(lambda: messagebox.showerror("Print failed", err))
             threading.Thread(target=work, daemon=True).start()
         bf = ttk.Frame(pad)
-        bf.grid(row=3, column=0, columnspan=3, sticky="e")
+        bf.grid(row=5, column=0, columnspan=3, sticky="e")
         ttk.Button(bf, text="Cancel", command=win.destroy).pack(side="right")
-        ttk.Button(bf, text="Print %d sheet(s)" % len(doc), style="Big.TButton", command=go).pack(
-            side="right", padx=8)
+        ttk.Button(bf, text="Print", style="Big.TButton", command=go).pack(side="right", padx=8)
         win.grab_set()
 
     # ---------- update ----------
@@ -2386,27 +3089,10 @@ class App(tk.Tk):
                 return
             if not newer:
                 if not silent:
-                    self.q.put(lambda: messagebox.showinfo("Update", "You have the latest version (%s)." % __version__))
+                    self.q.put(lambda: messagebox.showinfo(
+                        "Update", "You have the latest version.\n\nInstalled: v%s\nLatest: %s" % (__version__, tag)))
                 return
-            self.q.put(lambda: self.offer_update(tag, url))
-        threading.Thread(target=work, daemon=True).start()
-
-    def offer_update(self, tag, url):
-        if not url:
-            if messagebox.askyesno("Update", "Version %s is out, but no SheetPrinter.exe is attached yet.\nOpen the releases page?" % tag):
-                webbrowser.open(RELEASES_PAGE)
-            return
-        if not messagebox.askyesno("Update available", "New version %s is available (you have %s).\nUpdate now? The app will restart." % (tag, __version__)):
-            return
-        self.status.config(text="Downloading update...", foreground="#555")
-
-        def work():
-            try:
-                download_and_replace(url)
-                self.q.put(lambda: (self.destroy(), sys.exit(0)))
-            except Exception as e:
-                err = str(e)
-                self.q.put(lambda: messagebox.showerror("Update failed", err))
+            self.q.put(lambda: UpdateDialog(self, tag, url))
         threading.Thread(target=work, daemon=True).start()
 
 
